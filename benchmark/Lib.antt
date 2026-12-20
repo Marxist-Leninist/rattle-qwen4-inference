@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_budget.crate.needs as needs
+pub over_twenty {𝓁} : needs.over_twenty-needs {𝓁}
+over_twenty = record { overflow_mul-tokens = λ known. grind_qf; returns = λ known. grind_qf; }
+pub full_scan_bytes_second {𝓁} : needs.full_scan_bytes_second-needs {𝓁}
+full_scan_bytes_second = record { overflow_mul-result = λ known. grind_qf; returns = λ known. grind_qf; }
+pub no_regression {𝓁} : needs.no_regression-needs {𝓁}
+no_regression = record { returns = λ known. grind_qf; }
+pub verified_draft {𝓁} : needs.verified_draft-needs {𝓁}
+verified_draft = record { returns = λ known. grind_qf; }

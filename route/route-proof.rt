@@ -1,0 +1,10 @@
+// Integer witness for the clamping guard: all 256 terms are each
+// bounded by peak, and the selected set contains a peak term.
+// This lemma checks cross multiplication, not IEEE exp or sorting.
+#[total]
+pub fn route_mass_bound(total:u64,peak:u64,selected:u64)->bool
+ requires { total ≤ 1000000000000000 × peak ≤ 1000000000000 × selected ≤ 1000000000000 }
+ ensures { result ≡ true → 0 < peak × total ≤ 256 * selected × total < 16384 * selected }
+{
+ peak>0 && selected>=peak && total<=256*peak
+}

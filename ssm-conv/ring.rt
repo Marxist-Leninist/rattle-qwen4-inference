@@ -1,0 +1,13 @@
+// the window starts one slot after the current token write.
+#[total]
+pub fn chronological_slot(active:u32, tap:u32)->u32
+ requires { active < 4 × tap < 4 }
+ ensures {
+  result < 4 ×
+  (active + tap + 1 < 4 → result ≡ active + tap + 1) ×
+  (4 ≤ active + tap + 1 → result + 4 ≡ active + tap + 1)
+ }
+{
+ let i=active+tap+1;
+ if i<4 {i}else{i-4}
+}

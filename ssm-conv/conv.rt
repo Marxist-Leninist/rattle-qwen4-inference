@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+use std::{env,io};
+const K:usize=4;
+fn chronological_slot(active:usize,tap:usize)->usize{let i=active+tap+1;if i<4{i}else{i-4}}
+fn dot4(w:&[f32],v:[f32;4])->f32{
+ let mut a=0.0f32;
+ for i in 0..K{a=a+(w[i]*v[i]);}
+ a
+}
+fn materialized(x:&[f32],w:&[f32],t:usize,c:usize)->Vec<f32>{
+ let mut y=Vec::with_capacity(t*c);
+ for i in 0..t{
+  for j in 0..c{
+   let mut v=[0.0f32;K];
+   for k in 0..K{let next=i+k;if next>=K-1{v[k]=x[(next-(K-1))*c+j];}}
+   y.push(dot4(&w[j*K..j*K+K],v));
+  }
+ }
+ y
+}
+struct ConvCache {slots:Vec<f32>,next:usize,c:usize}
+impl ConvCache{
+ fn new(c:usize)->Self{Self{slots:vec![0.0f32;K*c],next:0,c:c}}
+ fn forward_one(&mut self,input:&[f32],w:&[f32],out:&mut Vec<f32>){
+  let c=self.c;let active=self.next;
+  assert!(input.len()==c&&w.len()==K*c);
+  self.slots[active*c..(active+1)*c].copy_from_slice(input);
+  for j in 0..c{
+   let mut v=[0.0f32;K];
+   for k in 0..K{v[k]=self.slots[chronological_slot(active,k)*c+j];}
+   out.push(dot4(&w[j*K..j*K+K],v));
+  }
+  self.next=(active+1)%K;
+ }
+}
+fn value(next:&mut u64)->f32{*next=(*next*16807)%2147483647;((*next%127)as f32-63.0)/19.0}
+fn main()->io::Result<()>{
+ let a:Vec<String>=env::args().collect(); assert!(a.len()==1);
+ let mut checked=0;
+ for (t,c) in [(1usize,8192usize),(17,8192),(128,64),(6,3),(21,11)]{
+  let mut s=1;
+  let w:Vec<f32>=(0..K*c).map(|_|value(&mut s)).collect();
+  let x:Vec<f32>=(0..t*c).map(|_|value(&mut s)).collect();
+  let a=materialized(&x,&w,t,c);
+  for split in [1usize,3,17,64]{
+   let mut y=Vec::new();let mut state=ConvCache::new(c);
+   for chunk in x.chunks(split*c){for input in chunk.chunks_exact(c){state.forward_one(input,&w,&mut y);}}
+   assert!(a.len()==y.len());
+   for j in 0..a.len(){assert!(a[j].to_bits()==y[j].to_bits());checked+=1;}
+  }
+ }
+ println!("CONV_PARITY exact_fp32={} full_channel_fixture=8192 history_slots=4 reset=per_sequence",checked);
+ Ok(())
+}

@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+use std::{fs::File,io::{self,Read,BufReader,Seek,SeekFrom}};
+mod iq_grid;
+const LIMIT:u64=256*1024*1024;
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+fn invalid()->io::Error{bad("invalid or truncated GGUF")}
+struct Reader{file:BufReader<File>,pos:u64,len:u64}
+impl Reader{
+ fn read(&mut self,b:&mut[u8])->io::Result<()>{
+  let end=self.pos.checked_add(b.len() as u64).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  self.file.read_exact(b)?;self.pos=end;Ok(())
+ }
+ fn skip(&mut self,n:u64)->io::Result<()>{
+  let end=self.pos.checked_add(n).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  if n<=128 { let mut temp=[0u8;128]; self.file.read_exact(&mut temp[..n as usize])?; } else { self.file.seek(SeekFrom::Start(end))?; }
+  self.pos=end;Ok(())
+ }
+ fn u32(&mut self)->io::Result<u32>{let mut b=[0u8;4];self.read(&mut b)?;Ok(u32::from_le_bytes(b))}
+ fn u64(&mut self)->io::Result<u64>{let mut b=[0u8;8];self.read(&mut b)?;Ok(u64::from_le_bytes(b))}
+ fn string(&mut self)->io::Result<String>{
+  let n=self.u64()?;
+  if n>1024*1024{return Err(bad("metadata string too large"));}
+  let mut b=vec![0u8;n as usize];self.read(&mut b)?;String::from_utf8(b).map_err(|_|invalid())
+ }
+ fn skipstring(&mut self)->io::Result<()>{let n=self.u64()?;self.skip(n)}
+ fn value(&mut self,t:u32)->io::Result<()>{
+  if t==8{return self.skipstring();}
+  if t==9{
+   let e=self.u32()?;let n=self.u64()?;
+   if n>16_000_000 || e==9{return Err(bad("unsupported GGUF array"));}
+   if e==8{for _ in 0..n{self.skipstring()?;}return Ok(());}
+   return self.skip(n.checked_mul(scalar_width(e)?).ok_or_else(invalid)?);
+  }
+  self.skip(scalar_width(t)?)
+ }
+}
+fn scalar_width(t:u32)->io::Result<u64>{match t{0|1|7=>Ok(1),2|3=>Ok(2),4|5|6=>Ok(4),10|11|12=>Ok(8),_=>Err(bad("unknown GGUF metadata type"))}}
+fn layout(t:u32)->Option<(u64,u64)>{
+ match t{
+ 0=>Some((1,4)),1=>Some((1,2)),2=>Some((32,18)),3=>Some((32,20)),
+ 6=>Some((32,22)),7=>Some((32,24)),8=>Some((32,34)),9=>Some((32,36)),
+ 10=>Some((256,84)),11=>Some((256,110)),12=>Some((256,144)),
+ 13=>Some((256,176)),14=>Some((256,210)),15=>Some((256,292)),
+ 16=>Some((256,66)),17=>Some((256,74)),18=>Some((256,98)),19=>Some((256,50)),
+ 20=>Some((32,18)),21=>Some((256,110)),22=>Some((256,82)),23=>Some((256,136)),
+ 24=>Some((1,1)),25=>Some((1,2)),26=>Some((1,4)),27|28=>Some((1,8)),
+ 29=>Some((256,56)),30=>Some((1,2)),
+ _=>None}
+}
+struct Tensor {name:String, axes:Vec<u64>,kind:u32,offset:u64,bytes:Option<u64>}
+fn inspect(path:&str,sample:Option<String>, sample_block:u64)->io::Result<()>{
+ let f=File::open(path)?;let len=f.metadata()?.len();
+ let mut r=Reader{file:BufReader::new(f),pos:0,len};
+ let mut magic=[0u8;4];r.read(&mut magic)?;if magic!=[71,71,85,70]{return Err(bad("not a little-endian GGUF"));}
+ let version=r.u32()?;if version!=3 && version!=2{return Err(bad("unsupported GGUF version or byte order"));}
+ let nt=r.u64()?;let nm=r.u64()?;
+ if nt>100_000 || nm>100_000{return Err(bad("GGUF index exceeds inspector limits"));}
+ let mut align=32u64;let mut arch=String::new();let mut split_no=None;let mut split_count=None;let mut split_tensors=None;
+ let mut metadata_keys=std::collections::BTreeSet::new();
+ for _ in 0..nm{
+  let k=r.string()?;let t=r.u32()?;
+  match k.as_str(){
+   "general.architecture" if t==8=>{arch=r.string()?;},
+   "general.alignment" if t==4=>{align=r.u32()? as u64;},
+   "split.no"|"split.count" if t==2=>{
+    let mut bytes=[0u8;2];r.read(&mut bytes)?;let v=u16::from_le_bytes(bytes);
+    if k=="split.no"{split_no=Some(v);}else{split_count=Some(v);}
+   },
+   "split.tensors.count" if t==5=>{split_tensors=Some(r.u32()?);},
+   "general.architecture"|"general.alignment"|"split.no"|"split.count"|"split.tensors.count"=>return Err(bad("unexpected type for required metadata")),
+   _=>{r.value(t)?;}
+  }
+  if !metadata_keys.insert(k){return Err(bad("duplicate metadata key"));}
+ }
+ if align==0 || align>1_048_576 || align&(align-1)!=0{return Err(bad("invalid GGUF alignment"));}
+ let mut tt=Vec::new();let mut names=std::collections::BTreeSet::new();
+ for _ in 0..nt{
+  let name=r.string()?;
+  if !names.insert(name.clone()){return Err(bad("duplicate tensor name"));}
+  let ndim=r.u32()?;if ndim==0 || ndim>4{return Err(bad("invalid tensor dimensions"));}
+  let mut axes=Vec::new();for _ in 0..ndim{let a=r.u64()?;if a==0{return Err(invalid());}axes.push(a);}
+  let kind=r.u32()?;let offset=r.u64()?;
+  if offset%align!=0{return Err(bad("unaligned tensor offset"));}
+  let bytes=match layout(kind){Some((block,bsize))=>{
+   if axes[0]%block!=0{return Err(bad("row width not a multiple of quant block size"));}
+   let mut acc=(axes[0]/block).checked_mul(bsize).ok_or_else(invalid)?;
+   for i in 1..axes.len(){acc=acc.checked_mul(axes[i]).ok_or_else(invalid)?;}
+   Some(acc)
+  },None=>None};
+  tt.push(Tensor{name,axes,kind,offset,bytes});
+ }
+ let start=r.pos.checked_add(align-1).ok_or_else(invalid)?/align*align;
+ if start>len{return Err(invalid());}
+ tt.sort_by_key(|v|v.offset);
+ for i in 0..tt.len(){
+  let v=&tt[i];let a=start.checked_add(v.offset).ok_or_else(invalid)?;
+  if a>=len{return Err(invalid());}
+  let end=match v.bytes{Some(b)=>a.checked_add(b).ok_or_else(invalid)?,None=>a};
+  if end>len{return Err(bad("tensor extends beyond file"));}
+  if i+1<tt.len(){let next=start.checked_add(tt[i+1].offset).ok_or_else(invalid)?;
+   if next<=a || next<end{return Err(bad("overlapping tensors"));}
+  }
+ }
+ println!("GGUF v{} architecture={:?} tensors={} metadata={} alignment={} data_start={} file_size={} split_no={:?} split_count={:?} split_tensors_count={:?}",version,arch,nt,nm,align,start,len,split_no,split_count,split_tensors);
+ if let Some(name)=sample{
+  let v=tt.iter().find(|v|v.name==name).ok_or_else(||bad("unknown tensor name"))?;
+  let (width,bytes)=layout(v.kind).ok_or_else(||bad("unsupported quant layout"))?;
+  let mut block=vec![0u8;bytes as usize];
+  let rel=sample_block.checked_mul(bytes).ok_or_else(invalid)?;
+  if rel.checked_add(bytes).ok_or_else(invalid)?>v.bytes.ok_or_else(invalid)?{return Err(bad("sample block exceeds tensor extent"));}
+  let pos=start.checked_add(v.offset).and_then(|x|x.checked_add(rel)).ok_or_else(invalid)?;
+  r.file.seek(SeekFrom::Start(pos))?;
+  r.file.read_exact(&mut block)?;
+  let out=decode_block(v.kind,&block,width as usize)?;
+  print!("BLOCK");
+  for x in out{print!(" {:08x}",x.to_bits());}
+  println!();
+  return Ok(());
+ }
+ for v in tt{println!("{:?}\ttype={}\tshape={:?}\tabsolute={}\tbytes={:?}",v.name,v.kind,v.axes,start+v.offset,v.bytes);}
+ Ok(())
+}
+fn half(b:u16)->f32 {
+ let hi=((b as u32)&0x8000)<<16;
+ let exp=((b as u32)>>10)&31;let f=(b as u32)&1023;
+ if exp==0{
+  let v=(f as f32)*0.000000059604644775390625;
+  return if hi==0{v}else{-v};
+ }
+ let e=if exp==31{255}else{exp+112};
+ f32::from_bits(hi|(e<<23)|(f<<13))
+}
+fn sign_mask(v:u32)->u32{
+ let parity=(v.count_ones()&1)<<7;
+ v|parity
+}
+fn little16(b:&[u8],i:usize)->u16{u16::from_le_bytes([b[i],b[i+1]])}
+fn little32(b:&[u8],i:usize)->u32{u32::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3]])}
+fn decode_block(kind:u32, b:&[u8], count:usize)->io::Result<Vec<f32>>{
+ if kind==0{return Ok(vec![f32::from_le_bytes([b[0],b[1],b[2],b[3]])]);}
+ if kind==30{return Ok(vec![f32::from_bits((u16::from_le_bytes([b[0],b[1]]) as u32)<<16)]);}
+ let d=half(u16::from_le_bytes([b[0],b[1]]));
+ if kind==1{return Ok(vec![d]);}
+ if kind!=2 && kind!=8 && kind!=19 && kind!=20 && kind!=12 && kind!=13 && kind!=16 && kind!=17 && kind!=29{return Err(bad("decoder not implemented for this quant type"));}
+ let mut out=vec![0f32;count];
+ if kind==2{
+  for j in 0..16{
+   let x=b[2+j];out[j]=d*((x&15) as f32-8.);out[16+j]=d*((x>>4) as f32-8.);
+  }
+ }else if kind==12 || kind==13{
+  let min=half(u16::from_le_bytes([b[2],b[3]]));
+  let qstart=if kind==12{16}else{48};
+  for group in 0..8{
+   let scale=if group<4{b[4+group]&63}else{(b[8+group]&15)|((b[group]>>6)<<4)};
+   let offset=if group<4{b[8+group]&63}else{(b[8+group]>>4)|((b[4+group]>>6)<<4)};
+   let dm=d*scale as f32;
+   let mm=min*offset as f32;
+   for j in 0..32{
+    let q=b[qstart+32*(group/2)+j];
+    let lower=if group%2==0{q&15}else{q>>4};
+    let high=if kind==13 && b[16+j]&(1u8<<group)!=0{16}else{0};
+    out[group*32+j]=dm*((lower|high) as f32)-mm;
+   }
+  }
+ }else if kind==29{
+  let d_bits=(little16(b,48)>>12)|((little16(b,50)>>8)&0xF0)|((little16(b,52)>>4)&0xF00)|(little16(b,54)&0xF000);
+  let block_scale=half(d_bits);
+  for group in 0..8{
+   let scales=little16(b,48+2*(group/2)) as usize;
+   for pack in 0..4{
+    let qh=(b[32+2*group+pack/2] as usize)>>(4*(pack%2));
+    let ix=b[4*group+pack] as usize|((qh&7)<<8);
+    let delta=if qh&8==0{0.125f32}else{-0.125f32};
+    let local=(scales>>(6*(group%2)+3*(pack/2)))&7;
+    let scale=block_scale*(2*local+1) as f32;
+    let code=iq_grid::GRID[ix];
+    for j in 0..8{
+     let signed=((code>>(8*j)) as u8) as i8;
+     out[32*group+8*pack+j]=scale*(signed as f32+delta);
+    }
+   }
+  }
+ }else if kind==16 || kind==17{
+  for group in 0..8{
+   let extra=if kind==16{little32(b,6+group*8)}else{0};
+   for pack in 0..4{
+    let (code,sign,scale)=if kind==16{
+     (iq_grid::XXS[b[2+8*group+pack] as usize],sign_mask((extra>>(7*pack))&127),extra>>28)
+    }else{
+     let i=little16(b,2+8*group+2*pack) as usize;
+     (iq_grid::XS[i&511],sign_mask((i>>9) as u32),((b[66+group]>>(4*(pack/2)))&15) as u32)
+    };
+    let scale=d*(0.5+scale as f32)*0.25;
+    for j in 0..8{
+     let v=((code>>(8*j)) as u8) as f32;
+     let sign=if sign&(1<<j)==0{1.}else{-1.};
+     out[32*group+8*pack+j]=scale*v*sign;
+    }
+   }
+  }
+ }else if kind==20{
+  let n=[-127i8,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+  for j in 0..16{
+   let x=b[2+j];out[j]=d*n[(x&15) as usize] as f32;out[16+j]=d*n[(x>>4) as usize] as f32;
+  }
+ }else if kind==8{
+  for j in 0..32{out[j]=d*((b[2+j] as i8) as f32);}
+ }else{
+  for group in 0..8{
+   let h=u16::from_le_bytes([b[34+2*group],b[35+2*group]]) as usize;
+   let delta=if h&0x8000!=0{-0.125f32}else{0.125f32};
+   let scale=d*(2*((h>>12)&7)+1) as f32;
+   for pack in 0..4{
+    let i=(b[2+4*group+pack] as usize)|(((h>>(3*pack))&7)<<8);
+    let code=iq_grid::GRID[i];
+    for j in 0..8{
+     let signed=((code>>(8*j)) as u8) as i8;
+     out[32*group+8*pack+j]=scale*((signed as f32)+delta);
+    }
+   }
+  }
+ }
+ Ok(out)
+}
+fn main()->io::Result<()>{
+ let mut a=std::env::args();a.next();
+ let path=a.next().ok_or_else(||bad("usage: gguf-inspect FILE [tensor-to-decode]"))?;
+ let name=a.next();let block=match a.next(){Some(v)=>v.parse::<u64>().map_err(|_|bad("invalid sample block"))?,None=>0};
+ if a.next().is_some(){return Err(bad("too many arguments"));}
+ inspect(&path,name,block)
+}

@@ -1,0 +1,33 @@
+// Forty eight generated tokens substantially under 2.4 seconds clear 20/s.
+// The flags are harness attestations, not supplied by the inference engine.
+#[total]
+pub fn over_twenty(tokens:u64,elapsed_us:u64,matched_weights:bool,matched_settings:bool,quality_ok:bool)->bool
+ requires { tokens ≤ 1000000 × elapsed_us ≤ 100000000000 }
+ ensures { result ≡ true → 48 ≤ tokens × 0 < elapsed_us × elapsed_us < tokens * 50000 × matched_weights ≡ true × matched_settings ≡ true × quality_ok ≡ true }
+{
+ tokens>=48 && elapsed_us>0 && elapsed_us<tokens*50000 && matched_weights && matched_settings && quality_ok
+}
+#[total]
+pub fn full_scan_bytes_second(total:u64)->u64
+ requires { total ≤ 900000000000000000 }
+ ensures { result ≡ total * 20 }
+{
+ total * 20
+}
+// Rate improvement is tested separately; resource comparisons are established
+// after same-device, same-quality runs. An absent accelerator is not a zero.
+#[total]
+pub fn no_regression(ram_ok:bool,disk_reads_ok:bool,cpu_ok:bool,gpu_ok:bool,quality_ok:bool)->bool
+ ensures { result ≡ true → ram_ok ≡ true × disk_reads_ok ≡ true × cpu_ok ≡ true × gpu_ok ≡ true × quality_ok ≡ true }
+{
+ ram_ok && disk_reads_ok && cpu_ok && gpu_ok && quality_ok
+}
+
+// Greedy next-token proposal is accepted only when target agrees. This rule
+// does not establish equality of the graph, tokenizers, caches or floats.
+#[total]
+pub fn verified_draft(draft:u32,target:u32)->u32
+ ensures { result ≡ target }
+{
+ if draft==target {draft}else{target}
+}

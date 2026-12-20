@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_ring.crate.needs as needs
+pub chronological_slot {𝓁} : needs.chronological_slot-needs {𝓁}
+chronological_slot = record { overflow_add-i = λ known. grind_qf; overflow_add-i-2 = λ known. grind_qf; overflow_sub-result = λ known. grind_qf; returns = λ known. grind_qf; }

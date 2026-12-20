@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+// Synthetic CPU-only IQ4_NL fused projection microbenchmark.
+const V:[i8;16]=[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+const OUT:usize=768;
+const H:usize=1024;
+const TOK:usize=16;
+const BLOCK:usize=32;
+const TILE:usize=4;
+fn half(b:u16)->f32 {
+ let hi=((b as u32)&0x8000)<<16;
+ let exp=((b as u32)>>10)&31;let f=(b as u32)&1023;
+ if exp==0 {
+  let v=(f as f32)*0.000000059604644775390625;
+  return if hi==0{v}else{-v};
+ }
+ let e=if exp==31{255}else{exp+112};
+ f32::from_bits(hi|(e<<23)|(f<<13))
+}
+fn unpack(w:&[u8],base:usize,q:&mut[f32;32]){
+ let d=half(u16::from_le_bytes([w[base],w[base+1]]));
+ for j in 0..16{
+  let z=w[base+2+j];
+  q[j]=d*V[(z&15) as usize] as f32;
+  q[j+16]=d*V[(z>>4) as usize] as f32;
+ }
+}
+fn scalar(w:&[u8],x:&[f32],y:&mut[f32]){
+ let mut q=[0f32;32];
+ for tok in 0..TOK{
+  for row in 0..OUT{
+   let mut a=0f32;
+   for block in 0..H/BLOCK{
+    unpack(w,18*(row*(H/BLOCK)+block),&mut q);
+    let start=tok*H+block*BLOCK;
+    for j in 0..32{a+=x[start+j]*q[j];}
+   }
+   y[tok*OUT+row]=a;
+  }
+ }
+}
+fn blocked(w:&[u8],x:&[f32],y:&mut[f32]){
+ let mut q=[0f32;32];
+ for panel in 0..TOK/TILE{
+  for row in 0..OUT{
+   let mut a=[0f32;TILE];
+   for block in 0..H/BLOCK{
+    unpack(w,18*(row*(H/BLOCK)+block),&mut q);
+    let start=(panel*TILE)*H+block*BLOCK;
+    for j in 0..32{
+     let z=q[j];let a0=start+j;
+     a[0]+=x[a0]*z;
+     a[1]+=x[a0+H]*z;
+     a[2]+=x[a0+2*H]*z;
+     a[3]+=x[a0+3*H]*z;
+    }
+   }
+   for k in 0..TILE{y[(panel*TILE+k)*OUT+row]=a[k];}
+  }
+ }
+}
+fn main(){
+ let mut x=vec![0f32;TOK*H];
+ let mut w=vec![0u8;18*OUT*(H/BLOCK)];
+ let mut y0=vec![0f32;TOK*OUT];let mut y1=y0.clone();
+ let mut seed=23453u64;
+ for i in 0..w.len(){seed=(seed*48271)%2147483647;w[i]=(seed%256) as u8;}
+ for i in 0..w.len()/18{
+  let scales=[0x3000u16,0x2b01,0x2823,0xb029,0x302a,0x30a1,0x3121,0xac23];
+  let bits=scales[i%8].to_le_bytes();w[i*18]=bits[0];w[i*18+1]=bits[1];
+ }
+ for i in 0..x.len(){seed=(seed*48271)%2147483647;x[i]=((seed%65536) as f32-32768.)/32768.;}
+ scalar(&w,&x,&mut y0);blocked(&w,&x,&mut y1);
+ let mut checked=0usize;
+ for i in 0..y0.len(){assert!(y0[i].to_bits()==y1[i].to_bits());checked+=1;}
+ println!("tile={} tokens={} hidden={} rows={} checked_output_bits={} packed_weights_bytes={} accumulations={} scalar_block_unpacks={} blocked_block_unpacks={}",TILE,TOK,H,OUT,checked,w.len(),OUT*H*TOK,OUT*(H/32)*TOK,OUT*(H/32)*(TOK/TILE));
+ let mut vals0=vec![];let mut vals1=vec![];
+ for i in 0..10{
+  let a0=std::time::Instant::now();
+  if i%2==0{scalar(&w,&x,&mut y0);}else{blocked(&w,&x,&mut y1);}
+  let da=a0.elapsed().as_nanos();
+  let b0=std::time::Instant::now();
+  if i%2==0{blocked(&w,&x,&mut y1);}else{scalar(&w,&x,&mut y0);}
+  let db=b0.elapsed().as_nanos();
+  if i%2==0{vals0.push(da);vals1.push(db);}else{vals0.push(db);vals1.push(da);}
+  let idx=(i*991)%y0.len();assert!(y0[idx].to_bits()==y1[idx].to_bits());
+  println!("repeat={} first={} scalar_ns={} blocked_ns={} sample={:08x}",i,if i%2==0{"scalar"}else{"blocked"},vals0[i],vals1[i],y0[idx].to_bits());
+ }
+ vals0.sort();vals1.sort();
+ println!("scalar_median_ns={} blocked_median_ns={}",(vals0[4]+vals0[5])/2,(vals1[4]+vals1[5])/2);
+}

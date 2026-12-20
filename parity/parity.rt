@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+use std::{env,fs,io};
+use std::io::{Read,BufReader};
+fn read4<R:Read>(r:&mut R)->io::Result<u32>{
+ let mut a=[0u8;4];r.read_exact(&mut a)?;Ok(u32::from_le_bytes(a))
+}
+fn exact<R:Read>(a:&mut R,b:&mut R,zone:&str,i:u32)->io::Result<u32>{
+ let x=read4(a)?;let y=read4(b)?;
+ if x!=y{eprintln!("MISMATCH zone={} at={} ref={} got={}",zone,i,x,y);return Err(io::Error::new(io::ErrorKind::InvalidData,"exact parity"));}
+ Ok(x)
+}
+fn float_pair<R:Read>(a:&mut R,b:&mut R,phase:u32,step:u32,stage:u32,i:u32,atol:f64,rtol:f64)->io::Result<()>{
+ let lx=f32::from_bits(read4(a)?);let ly=f32::from_bits(read4(b)?);
+ let x=lx as f64;let y=ly as f64;
+ let abs=(x-y).abs();let limit=atol+rtol*x.abs();
+ if !lx.is_finite() || !ly.is_finite() || abs>limit{
+  eprintln!("MISMATCH phase={} step={} operator={} index={} ref={} got={} error={} limit={}",phase,step,stage,i,x,y,abs,limit);
+  return Err(io::Error::new(io::ErrorKind::InvalidData,"numeric parity"));
+ }
+ Ok(())
+}
+fn main()->io::Result<()>{
+ let args:Vec<String>=env::args().collect();assert!(args.len()==5);
+ let atol:f64=args[3].parse().unwrap();let rtol:f64=args[4].parse().unwrap();
+ assert!(atol.is_finite()&&rtol.is_finite()&&atol>=0.0&&rtol>=0.0&&atol<=0.01&&rtol<=0.01);
+ let mut x=BufReader::new(fs::File::open(&args[1])?);
+ let mut y=BufReader::new(fs::File::open(&args[2])?);
+ let mut a=[0u8;8];let mut b=[0u8;8];x.read_exact(&mut a)?;y.read_exact(&mut b)?;
+ assert!(a==*b"Q4TRACE1" && b==a);
+ let mut h1=[0u8;32];let mut h2=[0u8;32];x.read_exact(&mut h1)?;y.read_exact(&mut h2)?;
+ if h1!=h2||!h1.iter().any(|v|*v!=0){return Err(io::Error::new(io::ErrorKind::InvalidData,"checkpoint fingerprint mismatch"));}
+ let vocab=exact(&mut x,&mut y,"vocab",0)?;
+ let phases=exact(&mut x,&mut y,"phases",0)?;
+ let operators=exact(&mut x,&mut y,"operators",0)?;
+ let prompt=exact(&mut x,&mut y,"prompt_len",0)?;
+ assert!(vocab==248320&&phases==2&&operators>0&&operators<=1024&&prompt>0&&prompt<=65536);
+ for i in 0..prompt {assert!(exact(&mut x,&mut y,"prompt_token",i)?<vocab);}
+ let mut nchecks=0u64;
+ for phase in 0..phases{
+  let steps=exact(&mut x,&mut y,"step_count",phase)?;
+  assert!(steps>0&&steps<=65536);
+  for step in 0..steps{
+   let token=exact(&mut x,&mut y,if phase==0 {"prefill_token"}else{"generated_token"},step)?;
+   assert!(token<vocab);
+   for stage in 0..operators{
+    assert!(exact(&mut x,&mut y,"operator_index",stage)?==stage);
+    let elems=exact(&mut x,&mut y,"probe_length",stage)?;
+    assert!(elems>0&&elems<=vocab);
+    for i in 0..elems {float_pair(&mut x,&mut y,phase,step,stage,i,atol,rtol)?;}
+    nchecks+=elems as u64;
+   }
+   assert!(exact(&mut x,&mut y,"logit_count",step)?==vocab);
+   for i in 0..vocab {float_pair(&mut x,&mut y,phase,step,operators,i,atol,rtol)?;}
+   nchecks+=vocab as u64;
+  }
+ }
+ let mut end=[0u8;1];
+ assert!(x.read(&mut end)?==0&&y.read(&mut end)?==0);
+ println!("TRACE_PARITY comparisons={} prompt_tokens={} operators_per_step={}",nchecks,prompt,operators);
+ Ok(())
+}

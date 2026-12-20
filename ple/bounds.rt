@@ -1,0 +1,27 @@
+// The hash modulo has already produced a residue in [0,size).
+#[total]
+pub fn bounded_row(residue:u64, offset:u64, size:u64, rows:u64)->u64
+ requires { residue < size × offset + size ≤ rows × rows ≤ 2147483647 }
+ ensures { offset ≤ result × result < offset + size × result < rows }
+{
+ offset+residue
+}
+// Validated actual IQ4_NL row shape 128 × n, four 18-byte blocks per row.
+// Return byte offset relative to tensor start, not disk sector traffic.
+#[total]
+pub fn row_start(row:u64, rows:u64)->u64
+ requires { row < rows × rows ≤ 2147483647 }
+ ensures { result ≡ row * 72 × result + 72 ≤ rows * 72 }
+{
+ row*72
+}
+
+// Given the witnessed plan cardinalities, logical gather bytes cannot
+// increase. Does not account for storage pages or plan bookkeeping.
+#[total]
+pub fn planned_row_bytes(unique:u64, original:u64)->u64
+ requires { unique ≤ original × original ≤ 262144 }
+ ensures { result ≡ unique * 72 × result ≤ original * 72 }
+{
+ unique*72
+}

@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.ple_bounds.crate.needs as needs
+pub bounded_row {𝓁} : needs.bounded_row-needs {𝓁}
+bounded_row = record { overflow_add-result = λ known. grind_qf; returns = λ known. grind_qf; }
+pub row_start {𝓁} : needs.row_start-needs {𝓁}
+row_start = record { overflow_mul-result = λ known. grind_qf; returns = λ known. grind_qf; }
+pub planned_row_bytes {𝓁} : needs.planned_row_bytes-needs {𝓁}
+planned_row_bytes = record { overflow_mul-result = λ known. grind_qf; returns = λ known. grind_qf; }

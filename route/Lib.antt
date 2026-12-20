@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_route.crate.needs as needs
+pub route_mass_bound {𝓁} : needs.route_mass_bound-needs {𝓁}
+route_mass_bound = record { overflow_mul-peak = λ known. grind_qf; returns = λ known. grind_qf; }

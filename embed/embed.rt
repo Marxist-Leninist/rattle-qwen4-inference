@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+use std::{env,fs,io};
+fn half(b:u16)->f32 {
+ let hi=((b as u32)&0x8000)<<16;
+ let exp=((b as u32)>>10)&31;let f=(b as u32)&1023;
+ if exp==0{
+  let v=(f as f32)*0.000000059604644775390625;
+  return if hi==0{v}else{-v};
+ }
+ let e=if exp==31{255}else{exp+112};
+ f32::from_bits(hi|(e<<23)|(f<<13))
+}
+const Q:[i8;16]=[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+const WIDTH:usize=2048;
+const STREAMS:usize=4;
+fn expand_row(raw:&[u8])->[f32;WIDTH] {
+ assert!(raw.len()==1152);
+ let mut v=[0.0f32;WIDTH];
+ for b in 0..64 {
+  let start=18*b;
+  let d=half(u16::from_le_bytes([raw[start],raw[start+1]]));
+  for n in 0..16 {
+   let x=raw[start+2+n] as usize;
+   v[32*b+n]=(Q[x&15] as f32)*d;
+   v[32*b+16+n]=(Q[x>>4] as f32)*d;
+  }
+ }
+ v
+}
+fn get_initial_hc(v:&[f32;WIDTH],stream:usize,column:usize)->f32{
+ assert!(stream<STREAMS&&column<WIDTH);
+ v[column]
+}
+fn main()->io::Result<()>{
+ let a:Vec<String>=env::args().collect();assert!(a.len()==3);
+ let raw=fs::read(&a[1])?;
+ let v=expand_row(&raw);
+ let mut bytes=Vec::with_capacity(4*WIDTH*STREAMS);
+ for stream in 0..STREAMS{ for column in 0..WIDTH{bytes.extend_from_slice(&get_initial_hc(&v,stream,column).to_bits().to_le_bytes());} }
+ fs::write(&a[2],&bytes)?;
+ println!("shared_initial_state_bytes={} logical_hc_bytes={} hc_streams={}",WIDTH*4,bytes.len(),STREAMS);
+ Ok(())
+}

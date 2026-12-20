@@ -1,0 +1,7 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_layout.crate.needs as needs
+pub logical_index {𝓁} : needs.logical_index-needs {𝓁}
+logical_index = record { overflow_mul-result = λ known. grind_qf; overflow_add-result = λ known. grind_qf; returns = λ known. grind_qf; }
+pub shared_index {𝓁} : needs.shared_index-needs {𝓁}
+shared_index = record { returns = λ known. grind_qf; }

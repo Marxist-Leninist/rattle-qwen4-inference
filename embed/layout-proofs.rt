@@ -1,0 +1,14 @@
+#[total]
+pub fn logical_index(stream:u64,column:u64)->u64
+ requires { stream < 4 × column < 2048 }
+ ensures { result ≡ 2048 * stream + column × result < 8192 }
+{
+ 2048 * stream + column
+}
+#[total]
+pub fn shared_index(stream:u64,column:u64)->u64
+ requires { stream < 4 × column < 2048 }
+ ensures { result ≡ column × result < 2048 }
+{
+ column
+}
