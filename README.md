@@ -4,7 +4,7 @@
 
 The Linux CPU forward pass now covers all 40 main layers for the target 1-bit Qwen4 GGUF. A separate exact-profile build matched all 862 captured tensors against llama.cpp. This public portable-math source is a distinct build and does not claim that exact parity result.
 
-Native Windows file mapping and one real quantized row are verified; end-to-end Windows generation, a live chat GUI, and full-model GPU inference are still in progress.
+Native Windows CPU generation is verified on the full split checkpoint from token IDs. See the [Win64 bridge and measured fixture](engine/windows/full/README.md). Full-model GPU inference remains unverified.
 
 [Original component preview](docs/initial-research-preview.md). Code only; no checkpoint weights or raw captures.
 
