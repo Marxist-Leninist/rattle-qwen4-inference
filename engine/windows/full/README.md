@@ -25,3 +25,5 @@ $env:Q4_ARITHMETIC_PROFILE='ggml-cpu-59b7165-avx2-fma-diagnostic'
 ```
 
 Replace the angle-bracket placeholders with quoted paths. Expected greedy token IDs: `20, 13, 271, 40`. The optimized Windows capture matched all 862 traced tensors for this fixture against the reference. In a short four-worker run series, wall time was 57.636 s for optimized quiet (two samples) versus 146.104 s for dev quiet (one sample), about 2.53× on this fixture only. Wall time is launch to exit, not decoder throughput. Use `compare-native-builds.ps1` for a fresh hash-pinned ABBA comparison.
+
+To test whether more CPU workers help, run `python tune-workers.py <O3.exe> <shard-1.gguf> <shard-2.gguf> <new-output-directory>` on an idle, cool Windows PC. The script alternates 4, 6 and 8 workers in balanced order, rejects altered outputs, and reports separate wall, first-token and decode medians. Those worker settings are not yet ranked on the MSI.
