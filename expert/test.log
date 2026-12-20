@@ -1,0 +1,1 @@
+PASS: 960 bit-identical projections over 20 F32/Q8_0 fixtures; 40 rejected range/NaN controls

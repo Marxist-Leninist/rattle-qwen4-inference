@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+use std::{env,fs,io};
+use std::io::{BufReader,Read,Seek,SeekFrom,Write};
+mod iq_grid;
+mod dequant;
+use dequant::{decode_block,layout};
+fn err()->io::Error{io::Error::other(String::from("bad expert tensor, shape, type, range, or value"))}
+fn bounded(s:&str)->io::Result<usize>{s.parse::<usize>().map_err(|_|err())}
+fn floats(path:&str,n:usize)->io::Result<Vec<f32>>{
+ let v=fs::read(path)?; if v.len()!=4*n{return Err(err());}
+ let mut out=Vec::with_capacity(n);
+ for j in 0..n{let i=4*j;let x=f32::from_le_bytes([v[i],v[i+1],v[i+2],v[i+3]]);
+  if !x.is_finite(){return Err(err());}out.push(x);
+ }
+ Ok(out)
+}
+fn matvec(path:&str,offset:u64,kind:u32,rows:usize,cols:usize,x:&[f32])->io::Result<Vec<f32>>{
+ if cols!=x.len()||cols>65536||rows>65536||cols==0||rows==0{return Err(err());}
+ let (w,b)=layout(kind).ok_or_else(err)?;
+ let w=w as usize;let b=b as usize;
+ if cols%w!=0||![0,1,2,8,12,13,16,17,19,20,29,30].contains(&kind){return Err(err());}
+ let n=cols/w;
+ let bytes=(rows as u64).checked_mul((b*n) as u64).ok_or_else(err)?;
+ let f=fs::File::open(path)?;
+ if offset.checked_add(bytes).ok_or_else(err)?>f.metadata()?.len(){return Err(err());}
+ let mut f=BufReader::new(f); f.seek(SeekFrom::Start(offset))?;
+ let mut row=vec![0u8;b*n];let mut y=Vec::with_capacity(rows);
+ for _ in 0..rows{
+  f.read_exact(&mut row)?; let mut sum=0.0f32;
+  for t in 0..n {
+   let q=decode_block(kind,&row[b*t..b*(t+1)],w)?;
+   for k in 0..w {let a=q[k]*x[w*t+k];sum=sum+a;}
+  }
+  if !sum.is_finite(){return Err(err());}
+  y.push(sum);
+ }
+ Ok(y)
+}
+fn sigmoid(z:f32)->f32{
+ if z>=0.0{let e=(-(z as f64)).exp_nearest();(1.0/(1.0+e)) as f32}
+ else{let e=(z as f64).exp_nearest();(e/(1.0+e)) as f32}
+}
+fn main()->io::Result<()>{
+ // Explicit typed raw tensor views. They can share the same immutable GGUF
+ // file with independently validated offsets from the inspector.
+ let a:Vec<String>=env::args().collect();
+ if a.len()!=15{return Err(err());}
+ let h=bounded(&a[1])?;let e=bounded(&a[2])?;
+ if h==0||e==0||h>65536||e>65536{return Err(err());}
+ let x=floats(&a[3],h)?;
+ let g=matvec(&a[4],a[5].parse().map_err(|_|err())?,a[6].parse().map_err(|_|err())?,e,h,&x)?;
+ let mut u=matvec(&a[7],a[8].parse().map_err(|_|err())?,a[9].parse().map_err(|_|err())?,e,h,&x)?;
+ for i in 0..e{u[i]=(g[i]*sigmoid(g[i]))*u[i];}
+ let y=matvec(&a[10],a[11].parse().map_err(|_|err())?,a[12].parse().map_err(|_|err())?,h,e,&u)?;
+ let weight:f32=a[13].parse().map_err(|_|err())?;
+ if !weight.is_finite()||weight<0.0{return Err(err());}
+ // The descriptor must validate and all output be computed before creating output.
+ let mut z=Vec::with_capacity(4*h);
+ for v in y {let u=v*weight;if !u.is_finite(){return Err(err());}z.extend_from_slice(&u.to_le_bytes());}
+ let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&a[14])?;
+ f.write_all(&z)?;
+ Ok(())
+}
