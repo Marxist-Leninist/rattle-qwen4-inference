@@ -1,0 +1,14 @@
+#[total]
+pub fn state_address(head:u64,value:u64,key:u64)->u64
+ requires { head < 32 × value < 128 × key < 128 }
+ ensures { result ≡ head * 16384 + value * 128 + key × result < 524288 }
+{
+ head*16384 + value*128 + key
+}
+#[total]
+pub fn query_address(head:u64,key:u64)->u64
+ requires { head < 32 × key < 128 }
+ ensures { result < 2048 }
+{
+ let h=if head<16 {head}else{head-16};h*128+key
+}

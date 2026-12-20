@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+use std::env;
+const D:usize=128;
+const HG:usize=16;
+const HV:usize=32;
+const GROUP_LEN:usize=HG*D;
+const V_LEN:usize=HV*D;
+const STATE_LEN:usize=V_LEN*D;
+const INV_SQRT_D:f32=f32::from_bits(0x3db504f3);
+// Inputs after Q/K L2 normalization, beta sigmoid, and log decay projection.
+// Matrix rows are the transposed GGML state [value channel][key channel].
+fn fused(m:&mut[f32],q:&[f32],k:&[f32],v:&[f32],g:&[f32],b:&[f32],y:&mut[f32]){
+ assert!(m.len()==STATE_LEN&&q.len()==GROUP_LEN&&k.len()==GROUP_LEN&&v.len()==V_LEN&&g.len()==HV&&b.len()==HV&&y.len()==V_LEN);
+ for h in 0..HV{
+  let p=(h%HG)*D;let decay=(g[h] as f64).exp_nearest() as f32;
+  assert!(decay.is_finite()&&g[h]<=0.0&&b[h]>=0.0&&b[h]<=1.0);
+  for j in 0..D{
+   let r=h*D+j;let start=r*D;let mut pred=0.0f32;
+   for i in 0..D{let a=start+i;let x=m[a]*decay;m[a]=x;let d=x*k[p+i];pred=pred+d;}
+   let delta=(v[r]-pred)*b[h];
+   let mut sum=0.0f32;
+   for i in 0..D{let a=start+i;let zz=delta*k[p+i];let x=m[a]+zz;m[a]=x;let d=x*q[p+i];sum=sum+d;}
+   y[r]=sum*INV_SQRT_D;
+  }
+ }
+}
+fn scalar(m:&mut[f32],q:&[f32],k:&[f32],v:&[f32],g:&[f32],b:&[f32],y:&mut[f32],bad_map:bool){
+ for h in 0..HV{
+  let p=(if bad_map {h/2}else{h%HG})*D;
+  let decay=(g[h] as f64).exp_nearest() as f32; let start=h*D*D;
+  for i in 0..D*D{m[start+i]=m[start+i]*decay;}
+  let mut delta=[0.0f32;D];
+  for j in 0..D{
+   let mut t=0.0f32;
+   for i in 0..D{let v=m[start+j*D+i]*k[p+i];t=t+v;}
+   delta[j]=(v[h*D+j]-t)*b[h];
+  }
+  for j in 0..D{for i in 0..D{let x=delta[j]*k[p+i];let z=start+j*D+i;m[z]=m[z]+x;}}
+  for j in 0..D{
+   let mut t=0.0f32;
+   for i in 0..D{let v=m[start+j*D+i]*q[p+i];t=t+v;}
+   y[h*D+j]=t*INV_SQRT_D;
+  }
+ }
+}
+fn fill(x:&mut[f32],seed:&mut u64,scale:f32){
+ for v in x {*seed=(*seed*48271)%2147483647;*v=((*seed%65536) as f32-32768.0)/32768.0*scale;}
+}
+fn main(){
+ let a:Vec<String>=env::args().collect();let n=if a.len()==2{a[1].parse::<usize>().unwrap()}else{12};assert!(n>1&&n<=200);
+ let mut seed=8279u64;let mut m=vec![0.0f32;STATE_LEN];fill(&mut m,&mut seed,0.125);
+ let mut r=m.clone();let mut q=vec![0.0f32;GROUP_LEN];let mut k=q.clone();
+ let mut v=vec![0.0f32;V_LEN];let mut y=v.clone();let mut z=v.clone();let mut g=[0.0f32;HV];let mut b=[0.0f32;HV];
+ let mut bound=0usize;let mut ts=Vec::new();let mut tf=Vec::new();
+ for t in 0..n{
+  fill(&mut q,&mut seed,0.06);fill(&mut k,&mut seed,0.06);fill(&mut v,&mut seed,0.3);
+  fill(&mut g,&mut seed,3.0);fill(&mut b,&mut seed,1.0);
+  for h in 0..HV{g[h]=-g[h].abs();b[h]=b[h].abs();}
+  if t==0{
+   let mut bad=m.clone();scalar(&mut bad,&q,&k,&v,&g,&b,&mut z,true);
+   fused(&mut m,&q,&k,&v,&g,&b,&mut y);
+   assert!(y.iter().zip(z.iter()).any(|(x,b)|x.to_bits()!=b.to_bits()));
+   scalar(&mut r,&q,&k,&v,&g,&b,&mut z,false);
+  }else if t%2==0{
+   let now=std::time::Instant::now();scalar(&mut r,&q,&k,&v,&g,&b,&mut z,false);ts.push(now.elapsed().as_nanos());
+   let now=std::time::Instant::now();fused(&mut m,&q,&k,&v,&g,&b,&mut y);tf.push(now.elapsed().as_nanos());
+  }else{
+   let now=std::time::Instant::now();fused(&mut m,&q,&k,&v,&g,&b,&mut y);tf.push(now.elapsed().as_nanos());
+   let now=std::time::Instant::now();scalar(&mut r,&q,&k,&v,&g,&b,&mut z,false);ts.push(now.elapsed().as_nanos());
+  }
+  for i in 0..STATE_LEN{assert!(m[i].to_bits()==r[i].to_bits());}
+  for i in 0..V_LEN{assert!(y[i].to_bits()==z[i].to_bits());}
+  bound+=STATE_LEN+V_LEN;
+ }
+ ts.sort();tf.sort();
+ println!("bits_checked={} state_bytes={} steps={} scalar_median_ns={} fused_median_ns={} wrong_grouping_rejected=true",bound,STATE_LEN*4,n,ts[ts.len()/2],tf[tf.len()/2]);
+}

@@ -1,0 +1,7 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_delta.crate.needs as needs
+pub state_address {𝓁} : needs.state_address-needs {𝓁}
+state_address = record { overflow_mul-result = λ known. grind_qf; overflow_mul-result-2 = λ known. grind_qf; overflow_add-result = λ known. grind_qf; overflow_add-result-2 = λ known. grind_qf; returns = λ known. grind_qf; }
+pub query_address {𝓁} : needs.query_address-needs {𝓁}
+query_address = record { overflow_sub-h = λ known. grind_qf; overflow_mul-result = λ known. grind_qf; overflow_add-result = λ known. grind_qf; returns = λ known. grind_qf; }
