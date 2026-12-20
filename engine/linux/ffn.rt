@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+//! One text token, Qwen4exp 35B-A3B. Matrix reads stay in Weights.
+//! The MSI checkpoint has split gate/up planes and one shared expert.
+use super::*;
+
+const WIDTH: usize = 2048;
+const EXPERTS: usize = 256;
+const ACTIVE: usize = 8;
+const INNER: usize = 512;
+
+// Apply softmax BEFORE ranking, as in the unfused reference. The ordering
+// for equal f32 scores is explicitly lower ID first. Keep only eight IDs.
+fn route(logits: &[f32], exact: bool) -> io::Result<([usize; ACTIVE], [f32; ACTIVE])> {
+    if logits.len() != EXPERTS { return Err(bad("expected 256 router logits")); }
+    let mut high = logits[0];
+    for &score in logits {
+        if !score.is_finite() { return Err(bad("non-finite router logit")); }
+        if score > high { high = score; }
+    }
+    let mut prob = [0.0f32; EXPERTS];
+    let mut mass = 0.0f64;
+    for i in 0..EXPERTS {
+        prob[i] = (logits[i] - high).exp();
+        mass += prob[i] as f64;
+    }
+    if !(mass >= 1.0 && mass.is_finite()) { return Err(bad("invalid router softmax")); }
+    let scale = (1.0f64 / mass) as f32;
+    if exact {elementwise_59b7165::softmax(logits, &mut prob);}
+    let mut ids = [EXPERTS; ACTIVE];
+    for i in 0..EXPERTS {
+        if !exact {prob[i] *= scale;}
+        let mut at = 0;
+        while at < ACTIVE && ids[at] != EXPERTS && prob[ids[at]] >= prob[i] {
+            at += 1;
+        }
+        if at < ACTIVE {
+            let mut slot = ACTIVE - 1;
+            while slot > at {
+                ids[slot] = ids[slot-1];
+                slot -= 1;
+            }
+            ids[at] = i;
+        }
+    }
+    // The selected mass is at least 8/256 for exact softmax, well above
+    // the reference lower clamp. There is no extra scale in this profile.
+    let mut selected = 0.0f32;
+    if exact {
+        let mut mass64=0.0f64;
+        for i in 0..ACTIVE {mass64+=prob[ids[i]] as f64;}
+        selected=mass64 as f32;
+    } else {for i in 0..ACTIVE { selected += prob[ids[i]]; }}
+    if selected < 0.00006103515625 { selected = 0.00006103515625; }
+    let mut weights = [0.0f32; ACTIVE];
+    for i in 0..ACTIVE { weights[i] = prob[ids[i]] / selected; }
+    Ok((ids, weights))
+}
+
+fn swiglu(mut gate: Vec<f32>, up: &[f32], exact: bool) -> io::Result<Vec<f32>> {
+    if gate.len() != INNER || up.len() != INNER { return Err(bad("invalid FFN inner width")); }
+    for j in 0..INNER {
+        gate[j] = silu_profile(gate[j], exact) * up[j];
+        if !gate[j].is_finite() { return Err(bad("non-finite SwiGLU")); }
+    }
+    Ok(gate)
+}
+
+pub fn step(w: &mut Weights, il: usize, x: &[f32]) -> io::Result<Vec<f32>> {
+    if x.len() != WIDTH { return Err(bad("invalid FFN input width")); }
+    let logits = w.mv(&name(il, "ffn_gate_inp.weight"), x)?;
+    let (ids, weights) = route(&logits, w.exact_cpu)?;
+    trace_ids(il, &ids);
+    let down_name = name(il, "ffn_down_exps.weight");
+    let gate_name = name(il, "ffn_gate_exps.weight");
+    let up_name = name(il, "ffn_up_exps.weight");
+    let packed_name = name(il, "ffn_gate_up_exps.weight");
+    let packed = w.has(&packed_name);
+    if packed && (w.has(&gate_name) || w.has(&up_name)) {
+        return Err(bad("ambiguous FFN gate/up layout"));
+    }
+    let mut y = vec![0.0f32; WIDTH];
+    for i in 0..ACTIVE {
+        let id = ids[i];
+        let hidden = if packed {
+            let joined = w.expert(&packed_name, id, x)?;
+            if joined.len() != 2 * INNER { return Err(bad("invalid fused FFN width")); }
+            swiglu(joined[..INNER].to_vec(), &joined[INNER..], w.exact_cpu)?
+        } else {
+            let gate = w.expert(&gate_name, id, x)?;
+            let up = w.expert(&up_name, id, x)?;
+            swiglu(gate, &up, w.exact_cpu)?
+        };
+        let down = w.expert(&down_name, id, &hidden)?;
+        if down.len() != WIDTH { return Err(bad("invalid expert output width")); }
+        for j in 0..WIDTH {
+            let term = down[j] * weights[i];
+            y[j] = if i == 0 { term } else { y[j] + term };
+        }
+    }
+    // Shared expert has an independent scalar gate applied AFTER its down projection.
+    let g = w.vec(&name(il, "ffn_gate_inp_shexp.weight"))?;
+    if g.len() != WIDTH { return Err(bad("invalid shared expert gate width")); }
+    let dot = if w.exact_cpu {
+        f32_dot_59b7165::dot(&g, x)?
+    } else {
+        let mut sum = 0.0f32;
+        for j in 0..WIDTH { sum += g[j] * x[j]; }
+        sum
+    };
+    if !dot.is_finite() { return Err(bad("non-finite shared expert logit")); }
+    let alpha = sigmoid_profile(dot,w.exact_cpu);
+    let gate = w.mv(&name(il, "ffn_gate_shexp.weight"), x)?;
+    let up = w.mv(&name(il, "ffn_up_shexp.weight"), x)?;
+    let hidden = swiglu(gate, &up, w.exact_cpu)?;
+    let down = w.mv(&name(il, "ffn_down_shexp.weight"), &hidden)?;
+    if down.len() != WIDTH { return Err(bad("invalid shared expert output width")); }
+    for j in 0..WIDTH {
+        y[j] += alpha * down[j];
+        if !y[j].is_finite() { return Err(bad("non-finite FFN output")); }
+    }
+    Ok(y)
+}
+

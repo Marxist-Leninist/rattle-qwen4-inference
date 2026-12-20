@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+// Arithmetic compatibility with ggml 59b7165's AVX2/FMA vector path.
+// Scalar Rattle expressions preserve the specified per-lane rounding order.
+// This module is an empirical compatibility implementation, not a theorem.
+
+pub fn exp_lane(x:f32)->f32 {
+    let z=x.mul_add(f32::from_bits(0x3fb8aa3b),12582912.0f32);
+    let n=z-12582912.0f32;
+    let b=(-n).mul_add(f32::from_bits(0x35bfbe8e),
+          (-n).mul_add(f32::from_bits(0x3f317200),x));
+    let e=z.to_bits().wrapping_shl(23);
+    let k=f32::from_bits(e.wrapping_add(0x3f800000));
+    let u=b*b;
+    let j=f32::from_bits(0x3c072010).mul_add(b,f32::from_bits(0x3d2b9f17))
+          .mul_add(u,f32::from_bits(0x3e2aaf33).mul_add(b,f32::from_bits(0x3efffedb)))
+          .mul_add(u,f32::from_bits(0x3f7ffff6)*b);
+    if n.abs()<=126.0 { return j.mul_add(k,k); }
+    let g=if n<=0.0 {0x82000000u32}else{0};
+    let s1=f32::from_bits(g.wrapping_add(0x7f000000));
+    if n.abs()>192.0 { return s1*s1; }
+    let s2=f32::from_bits(e.wrapping_sub(g));
+    s2.mul_add(j,s2)*s1
+}
+
+// Every SiLU vector in this pinned Qwen graph has a multiple-of-eight width.
+// Keep the scalar tail separate for exact small-operator fixtures.
+pub fn silu_lane(x:f32)->f32 {x/(1.0+exp_lane(0.0-x))}
+pub fn silu_scalar(x:f32)->f32 {x/(1.0+crate::platform_expf::expf(-x))}
+pub fn silu_row(input:&[f32],output:&mut[f32]) {
+    assert!(input.len()==output.len());
+    let vector=input.len()/8*8;
+    for i in 0..vector {output[i]=silu_lane(input[i]);}
+    for i in vector..input.len() {output[i]=silu_scalar(input[i]);}
+}
+
+pub fn sigmoid(x:f32)->f32 {1.0/(1.0+crate::platform_expf::expf(-x))}
+
+// Windows UCRT log1pf uses a rounded 1+x plus a correction for the
+// addition error. GDN only calls this for finite, nonnegative exp(x).
+// Preserve every f32 rounding point rather than replacing it with ln_1p.
+pub fn log1p_nonnegative(x:f32)->f32 {
+    assert!(x>=0.0 && x.is_finite());
+    let u=1.0f32+x;
+    crate::platform_logf::logf(u)-((u-1.0f32)-x)/u
+}
+
+pub fn softplus(x:f32)->f32 {
+    if x>20.0 {x}else{log1p_nonnegative(crate::platform_expf::expf(x))}
+}
+
+// GGML sums each AVX2 group in f32, then accumulates groups in f64.
+// This differs from summing every exponential directly into f64.
+pub fn softmax(input:&[f32],output:&mut[f32]) {
+    assert!(!input.is_empty() && input.len()==output.len());
+    let mut high=f32::NEG_INFINITY;
+    for &x in input {if x>high {high=x;}}
+    let vector=input.len()/8*8;
+    let mut sum=0.0f64;
+    for at in (0..vector).step_by(8) {
+        for j in 0..8 {output[at+j]=exp_lane(input[at+j]-high);}
+        let a0=output[at+4]+output[at];
+        let a1=output[at+5]+output[at+1];
+        let a2=output[at+6]+output[at+2];
+        let a3=output[at+7]+output[at+3];
+        sum+=((a0+a2)+(a1+a3)) as f64;
+    }
+    for i in vector..input.len() {
+        output[i]=crate::platform_expf::expf(input[i]-high);
+        sum+=output[i] as f64;
+    }
+    let scale=(1.0f64/sum) as f32;
+    for y in output {*y *= scale;}
+}

@@ -1,0 +1,25 @@
+{
+  "scope": "Internal exact arithmetic profile only; not the portable-math export",
+  "fixture": "Qwen4-35B-A3B UD-IQ1_S; seven consumed tokens, greedy baseline",
+  "reference_implementation": "pinned llama.cpp CPU oracle",
+  "source_sha256": "5b01d9718a3ffa9685a08d4592d91b847f0ed066da211d09ee59d94a69564608",
+  "binary_sha256": "1c49dcf09b0fb6128ad6de604869289d19eccfe87ed2b563ab75a0e55af8248b",
+  "rattle_compiler_sha256": "31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a",
+  "runtime_tree_sha256": "5944f2b3fb654ed1fa64164c634d8b29f7ec5d33e867edae5c407f2e2ab74348",
+  "stages_compared": 862,
+  "stages_bit_exact": 862,
+  "finite_values_checked": 6234112,
+  "max_absolute_error": 0.0,
+  "prompt_token_ids": [
+    17,
+    10,
+    17,
+    28
+  ],
+  "greedy_outputs": [
+    20,
+    13,
+    271,
+    40
+  ]
+}

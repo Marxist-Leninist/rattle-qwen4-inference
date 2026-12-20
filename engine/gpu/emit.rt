@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+const H:usize=2048;
+const B:usize=H/32;
+const RB:usize=B*18;
+const MAX_ROWS:usize=4096;
+const V:[i8;16]=[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+fn half(u:u16)->Option<f32>{
+ let sign=((u as u32)&0x8000)<<16;
+ let e=((u as u32)>>10)&31;let f=(u as u32)&1023;
+ if e==31{return None;}
+ if e==0{return Some(if sign==0{f as f32*0.000000059604644775390625}else{-(f as f32)*0.000000059604644775390625});}
+ Some(f32::from_bits(sign|((e+112)<<23)|(f<<13)))
+}
+fn reference()->io::Result<()>{
+ let mut d=Vec::new();io::stdin().take((H*4+RB*MAX_ROWS+1) as u64).read_to_end(&mut d)?;
+ if d.len()<=H*4 || (d.len()-H*4)%RB!=0 || d.len()>H*4+RB*MAX_ROWS{return Err(bad("invalid packed input length"));}
+ let n=(d.len()-H*4)/RB;
+ let mut x=[0f32;H];
+ for i in 0..H{
+   let j=i*4;x[i]=f32::from_le_bytes([d[j],d[j+1],d[j+2],d[j+3]]);
+   if !x[i].is_finite() || x[i].abs()>65504.{return Err(bad("input overflow not excluded"));}
+ }
+ let mut out=vec![0u8;n*4];
+ for r in 0..n{
+   let mut y=0f32;
+   for b in 0..B {
+     let w=H*4+r*RB+b*18;
+     let scale=half(u16::from_le_bytes([d[w],d[w+1]])).ok_or_else(||bad("nonfinite IQ4 scale"))?;
+     for j in 0..32 {
+       let byte=d[w+2+(j%16)];
+       let k=if j<16 {byte&15}else{byte>>4};
+       let q=scale*(V[k as usize] as f32);
+       y+=x[b*32+j]*q;
+     }
+   }
+   if !y.is_finite(){return Err(bad("nonfinite projection"));}
+   let z=y.to_le_bytes(); for j in 0..4{out[4*r+j]=z[j];}
+ }
+ io::stdout().write_all(&out)
+}
+fn emit(warp:bool){
+ println!(".version 6.4\n.target sm_75\n.address_size 64");
+ print!(".const .align 1 .b8 iq4_levels[16] = {{");
+ for i in 0..16 {if i!=0{print!(",");}print!("{}",V[i] as u8);}
+ println!("}};");
+ if warp {emit_warp();return;}
+ print!(r#"
+.visible .entry iq4_matvec_2048(
+  .param .u64 w_ptr, .param .u64 x_ptr, .param .u64 y_ptr, .param .u32 rows
+)
+{{
+ .reg .pred %p<8>;
+ .reg .b16 %h;
+ .reg .b32 %r<20>;
+ .reg .b64 %rd<16>;
+ .reg .f32 %f<7>;
+ ld.param.u64 %rd0,[w_ptr];
+ ld.param.u64 %rd1,[x_ptr];
+ ld.param.u64 %rd2,[y_ptr];
+ ld.param.u32 %r0,[rows];
+ setp.gt.u32 %p0,%r0,{max_rows};
+ @%p0 bra DONE;
+ mov.u32 %r1,%ctaid.x;
+ mov.u32 %r2,%ntid.x;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,%r2,%r3;
+ setp.ge.u32 %p1,%r4,%r0;
+ @%p1 bra DONE;
+ mul.wide.u32 %rd3,%r4,{row_bytes};
+ add.u64 %rd4,%rd0,%rd3;
+ mov.u64 %rd5,iq4_levels;
+ mov.u32 %r5,0;
+ mov.f32 %f0,0f00000000;
+BLOCK:
+ ld.global.b16 %h,[%rd4];
+ cvt.f32.f16 %f1,%h;
+ mov.u32 %r6,0;
+LANE:
+ and.b32 %r7,%r6,15;
+ add.u32 %r8,%r7,2;
+ cvt.u64.u32 %rd6,%r8;
+ add.u64 %rd7,%rd4,%rd6;
+ ld.global.u8 %r9,[%rd7];
+ and.b32 %r10,%r9,15;
+ shr.u32 %r11,%r9,4;
+ setp.lt.u32 %p2,%r6,16;
+ selp.u32 %r12,%r10,%r11,%p2;
+ cvt.u64.u32 %rd8,%r12;
+ add.u64 %rd9,%rd5,%rd8;
+ ld.const.s8 %r13,[%rd9];
+ cvt.rn.f32.s32 %f2,%r13;
+ mul.rn.f32 %f3,%f1,%f2;
+ mad.lo.u32 %r14,%r5,32,%r6;
+ mul.wide.u32 %rd10,%r14,4;
+ add.u64 %rd11,%rd1,%rd10;
+ ld.global.f32 %f4,[%rd11];
+ mul.rn.f32 %f5,%f4,%f3;
+ add.rn.f32 %f0,%f0,%f5;
+ add.u32 %r6,%r6,1;
+ setp.lt.u32 %p3,%r6,32;
+ @%p3 bra LANE;
+ add.u64 %rd4,%rd4,18;
+ add.u32 %r5,%r5,1;
+ setp.lt.u32 %p4,%r5,{blocks};
+ @%p4 bra BLOCK;
+ mul.wide.u32 %rd12,%r4,4;
+ add.u64 %rd13,%rd2,%rd12;
+ st.global.f32 [%rd13],%f0;
+DONE:
+ ret;
+}}
+"#,max_rows=MAX_ROWS,row_bytes=RB,blocks=B);
+}
+fn emit_warp(){
+ print!(r#"
+.visible .entry iq4_matvec_2048(
+  .param .u64 w_ptr, .param .u64 x_ptr, .param .u64 y_ptr, .param .u32 rows
+)
+{{
+ .reg .pred %p<8>;
+ .reg .b16 %h;
+ .reg .b32 %r<24>;
+ .reg .b64 %rd<16>;
+ .reg .f32 %f<12>;
+ ld.param.u64 %rd0,[w_ptr];
+ ld.param.u64 %rd1,[x_ptr];
+ ld.param.u64 %rd2,[y_ptr];
+ ld.param.u32 %r0,[rows];
+ setp.gt.u32 %p0,%r0,{max_rows};
+ @%p0 bra DONE;
+ mov.u32 %r1,%ctaid.x;
+ mov.u32 %r2,%ntid.x;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,%r2,%r3;
+ shr.u32 %r15,%r4,5;
+ and.b32 %r6,%r3,31;
+ setp.ge.u32 %p1,%r15,%r0;
+ @%p1 bra DONE;
+ mul.wide.u32 %rd3,%r15,{row_bytes};
+ add.u64 %rd4,%rd0,%rd3;
+ mov.u64 %rd5,iq4_levels;
+ mov.u32 %r5,0;
+ mov.f32 %f0,0f00000000;
+BLOCK:
+ ld.global.b16 %h,[%rd4];
+ cvt.f32.f16 %f1,%h;
+ and.b32 %r7,%r6,15;
+ add.u32 %r8,%r7,2;
+ cvt.u64.u32 %rd6,%r8;
+ add.u64 %rd7,%rd4,%rd6;
+ ld.global.u8 %r9,[%rd7];
+ and.b32 %r10,%r9,15;
+ shr.u32 %r11,%r9,4;
+ setp.lt.u32 %p2,%r6,16;
+ selp.u32 %r12,%r10,%r11,%p2;
+ cvt.u64.u32 %rd8,%r12;
+ add.u64 %rd9,%rd5,%rd8;
+ ld.const.s8 %r13,[%rd9];
+ cvt.rn.f32.s32 %f2,%r13;
+ mul.rn.f32 %f3,%f1,%f2;
+ mad.lo.u32 %r14,%r5,32,%r6;
+ mul.wide.u32 %rd10,%r14,4;
+ add.u64 %rd11,%rd1,%rd10;
+ ld.global.f32 %f4,[%rd11];
+ mul.rn.f32 %f5,%f4,%f3;
+ add.rn.f32 %f0,%f0,%f5;
+ add.u64 %rd4,%rd4,18;
+ add.u32 %r5,%r5,1;
+ setp.lt.u32 %p4,%r5,{blocks};
+ @%p4 bra BLOCK;
+"#,max_rows=MAX_ROWS,row_bytes=RB,blocks=B);
+ for stride in [16u32,8,4,2,1]{
+   println!(" mov.b32 %r17,%f0;
+ shfl.sync.bfly.b32 %r18,%r17,{},31,0xffffffff;
+ mov.b32 %f6,%r18;
+ add.rn.f32 %f0,%f0,%f6;",stride);
+ }
+ print!(r#"
+ setp.ne.u32 %p5,%r6,0;
+ @%p5 bra DONE;
+ mul.wide.u32 %rd12,%r15,4;
+ add.u64 %rd13,%rd2,%rd12;
+ st.global.f32 [%rd13],%f0;
+DONE:
+ ret;
+}}
+"#);
+}
+fn main()->io::Result<()>{match std::env::args().nth(1).as_deref(){Some("emit")=>{emit(false);Ok(())},Some("emit-warp")=>{emit(true);Ok(())},Some("cpu")=>reference(),_=>Err(bad("usage: iq4-rattle emit|cpu"))}}

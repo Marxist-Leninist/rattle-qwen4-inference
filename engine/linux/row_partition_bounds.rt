@@ -1,0 +1,55 @@
+// Bounded arithmetic for rows_exact's recursive row partition.
+// Contracts are checked relative to imported core contracts. This module does
+// not prove slice/thread implementations, dot products, I/O, or the full engine.
+#[total]
+pub fn worker_left(nt:u64)->u64
+ requires { 2 ≤ nt × nt ≤ 8 }
+ ensures { 1 ≤ result × result < nt × result ≤ 4 }
+{
+ nt/2
+}
+#[total]
+pub fn worker_right(nt:u64,left:u64)->u64
+ requires { 2 ≤ nt × nt ≤ 8 × 1 ≤ left × left < nt }
+ ensures { 1 ≤ result × result < nt × left + result ≡ nt }
+{
+ nt-left
+}
+#[total]
+pub fn row_mid(rows:u64,nt:u64)->u64
+ requires { 2 ≤ nt × nt ≤ 8 × nt ≤ rows × rows ≤ 248320 }
+ ensures { 1 ≤ result × result < rows }
+{
+ let left=nt/2;
+ let numerator=rows*left;
+ numerator/nt
+}
+#[total]
+pub fn rows_remaining(rows:u64,mid:u64)->u64
+ requires { 1 ≤ mid × mid < rows × rows ≤ 248320 }
+ ensures { 1 ≤ result × result < rows × mid + result ≡ rows }
+{
+ rows-mid
+}
+#[total]
+pub fn byte_offset(rows:u64,stride:u64,mid:u64)->u64
+ requires { rows ≤ 248320 × 1 ≤ stride × stride ≤ 4194304 × rows * stride ≤ 4194304 × mid ≤ rows }
+ ensures { result ≡ mid * stride × result ≤ rows * stride × result ≤ 4194304 }
+{
+ mid*stride
+}
+#[total]
+pub fn span_remaining(bytes:u64,prefix:u64)->u64
+ requires { prefix ≤ bytes × bytes ≤ 4194304 }
+ ensures { result ≤ bytes × prefix + result ≡ bytes }
+{
+ bytes-prefix
+}
+#[total]
+pub fn row_end(rows:u64,stride:u64,row:u64)->u64
+ requires { rows ≤ 248320 × 1 ≤ stride × stride ≤ 4194304 × rows * stride ≤ 4194304 × row < rows }
+ ensures { result ≡ (row + 1) * stride × result ≤ rows * stride × result ≤ 4194304 }
+{
+ let next=row+1;
+ next*stride
+}

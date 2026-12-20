@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+// Scalar transcription of 59b7165's x86 AVX2/FMA F32 dot and mad semantics.
+// Four independent eight-lane accumulators, followed by the exact AVX
+// reduction tree. This numerical compatibility module is not a theorem.
+use std::io;
+
+fn bad(s: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, s) }
+
+fn half_at(b: &[u8], i: usize) -> f32 {
+    let v = u16::from_le_bytes([b[2*i], b[2*i+1]]) as u32;
+    let sign = (v & 0x8000) << 16;
+    let e = (v >> 10) & 31;
+    let m = v & 1023;
+    if e == 0 {
+        let x = m as f32 * 0.000000059604644775390625;
+        return if sign == 0 { x } else { -x };
+    }
+    f32::from_bits(sign | ((if e == 31 { 255 } else { e + 112 }) << 23) | (m << 13))
+}
+
+pub fn dot_f32(weights: &[u8], x: &[f32]) -> io::Result<f32> {
+    let bytes = x.len().checked_mul(4).ok_or_else(|| bad("F32 dot length overflow"))?;
+    if weights.len() != bytes { return Err(bad("F32 packed weight length mismatch")); }
+    let mut w = Vec::with_capacity(x.len());
+    for i in 0..x.len() {
+        let at = 4*i;
+        w.push(f32::from_bits(u32::from_le_bytes([weights[at], weights[at+1], weights[at+2], weights[at+3]])));
+    }
+    dot(&w, x)
+}
+
+pub fn dot_f16(weights: &[u8], x: &[f32]) -> io::Result<f32> {
+    let n = x.len();
+    let bytes = n.checked_mul(2).ok_or_else(|| bad("F16 dot length overflow"))?;
+    if weights.len() != bytes { return Err(bad("F16 packed weight length mismatch")); }
+    let mut acc = [[0.0f32; 8]; 4];
+    let mut i = 0;
+    while n-i >= 32 {
+        for a in 0..4 {
+            for lane in 0..8 {
+                let at = i + 8*a + lane;
+                acc[a][lane] = half_at(weights, at).mul_add(x[at], acc[a][lane]);
+            }
+        }
+        i += 32;
+    }
+    while n-i >= 8 {
+        for lane in 0..8 {
+            acc[0][lane] = half_at(weights, i+lane).mul_add(x[i+lane], acc[0][lane]);
+        }
+        i += 8;
+    }
+    let mut lanes = [0.0f32; 8];
+    for lane in 0..8 {
+        lanes[lane] = (acc[0][lane] + acc[1][lane])
+                    + (acc[2][lane] + acc[3][lane]);
+    }
+    let a = lanes[0] + lanes[4];
+    let b = lanes[1] + lanes[5];
+    let c = lanes[2] + lanes[6];
+    let d = lanes[3] + lanes[7];
+    let mut sum = ((a+c) + (b+d)) as f64;
+    while i < n {
+        sum += (half_at(weights, i) * x[i]) as f64;
+        i += 1;
+    }
+    let out = sum as f32;
+    if !out.is_finite() { return Err(bad("non-finite F16/F32 dot")); }
+    Ok(out)
+}
+
+pub fn dot(x: &[f32], y: &[f32]) -> io::Result<f32> {
+    if x.len() != y.len() { return Err(bad("F32 dot length mismatch")); }
+    let n = x.len();
+    let np = n / 32 * 32;
+    let mut acc = [[0.0f32; 8]; 4];
+    let mut i = 0;
+    while i < np {
+        for a in 0..4 {
+            for lane in 0..8 {
+                let at = i + 8 * a + lane;
+                acc[a][lane] = x[at].mul_add(y[at], acc[a][lane]);
+            }
+        }
+        i += 32;
+    }
+    let mut lanes = [0.0f32; 8];
+    for lane in 0..8 {
+        lanes[lane] = (acc[0][lane] + acc[2][lane])
+                    + (acc[1][lane] + acc[3][lane]);
+    }
+    // _mm_add_ps(low128, high128), then two _mm_hadd_ps operations.
+    // This differs from the shuffle reduction used by some quantized dots.
+    let a = lanes[0] + lanes[4];
+    let b = lanes[1] + lanes[5];
+    let c = lanes[2] + lanes[6];
+    let d = lanes[3] + lanes[7];
+    let mut sum = (a + b) + (c + d);
+    for at in np..n {
+        let product = x[at] * y[at];
+        sum += product;
+    }
+    if !sum.is_finite() { return Err(bad("non-finite F32 dot")); }
+    Ok(sum)
+}
+
+pub fn mad(y: &mut [f32], x: &[f32], v: f32) -> io::Result<()> {
+    if y.len() != x.len() { return Err(bad("F32 mad length mismatch")); }
+    let np = y.len() / 32 * 32;
+    for i in 0..np {
+        y[i] = x[i].mul_add(v, y[i]);
+        if !y[i].is_finite() { return Err(bad("non-finite F32 mad")); }
+    }
+    for i in np..y.len() {
+        let product = x[i] * v;
+        y[i] += product;
+        if !y[i].is_finite() { return Err(bad("non-finite F32 mad")); }
+    }
+    Ok(())
+}
+
+// PLE's only F16 matrix has four taps. The pinned AVX/F16C F16/F32
+// callback widens the weights, rounds each product to F32, and accumulates
+// these four scalar leftovers in F64. Activations remain F32.
+pub fn dot4_f16_f32(weight: &[f32], x: &[f32]) -> io::Result<f32> {
+    if weight.len() != 4 || x.len() != 4 { return Err(bad("F16/F32 PLE dot width mismatch")); }
+    let mut sum = 0.0f64;
+    for i in 0..4 { sum += (weight[i] * x[i]) as f64; }
+    let out = sum as f32;
+    if !out.is_finite() { return Err(bad("non-finite F16/F32 PLE dot")); }
+    Ok(out)
+}

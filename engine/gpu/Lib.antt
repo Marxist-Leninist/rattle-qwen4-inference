@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+use Rattle.qwen_route.crate.needs as needs
+pub strict_rank {𝓁} : needs.strict_rank-needs {𝓁}
+strict_rank = record { overflow_mul-err = λ known. grind_qf; overflow_add-ref_other = λ known. grind_qf; overflow_add-candidate_win = λ known. grind_qf; overflow_add-ref_other-then-candidate_win-ref_win = λ known. grind_qf; returns = λ known. grind_qf; }

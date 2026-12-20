@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+//! Text-only per-layer embedding for the 35B-A3B UD-IQ1_S GGUF profile.
+//! Use a fresh State per sequence and checkpoint. EOS cuts the index history,
+//! but does not erase the convolution history of an ongoing sequence.
+use super::*;
+
+const WIDTH: usize = 2048;
+const CHANNELS: usize = 4 * WIDTH;
+const HEADS: usize = 16;
+const ROW: usize = 128;
+const EOS: usize = 248044;
+const FACTORS: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
+const OFFSETS: [usize; HEADS] = [
+    0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+    80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747,
+];
+const SIZES: [u64; HEADS] = [
+    10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+    10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339,
+];
+
+// At most 8 immutable decoded rows per head. Preserve logical head order
+// even when only some reads hit. A cache miss changes no sequence position.
+const WAYS: usize = 8;
+const SLOTS: usize = WAYS * HEADS;
+const UNSET: usize = 160003584;
+pub struct State {
+    last: usize,
+    older: usize,
+    cursor: usize,
+    history: Vec<f32>,
+    ids: [usize; SLOTS],
+    next: [usize; HEADS],
+    cache: Vec<f32>,
+}
+
+pub fn new() -> State {
+    State {
+        last: EOS, older: EOS, cursor: 0,
+        history: vec![0.0; 9 * CHANNELS],
+        ids: [UNSET; SLOTS], next: [0; HEADS], cache: vec![0.0; SLOTS * ROW],
+    }
+}
+
+fn gather(w: &mut Weights, token: usize, st: &mut State) -> io::Result<Vec<f32>> {
+    let older = if st.last == EOS { EOS } else { st.older };
+    let pair = (token as u64).wrapping_mul(FACTORS[0])
+             ^ (st.last as u64).wrapping_mul(FACTORS[1]);
+    let triple = pair ^ (older as u64).wrapping_mul(FACTORS[2]);
+    let mut emb = Vec::with_capacity(WIDTH);
+    for h in 0..HEADS {
+        let mix = if h < 8 { pair } else { triple };
+        let row = OFFSETS[h] + (mix % SIZES[h]) as usize;
+        let mut slot = h * WAYS;
+        while slot < (h + 1) * WAYS && st.ids[slot] != row {
+            slot += 1;
+        }
+        if slot == (h + 1) * WAYS {
+            let x = w.row("per_layer_token_embd.weight", row)?;
+            if x.len() != ROW { return Err(bad("wrong PLE embedding width")); }
+            slot = h * WAYS + st.next[h];
+            st.next[h] = (st.next[h] + 1) % WAYS;
+            st.cache[slot * ROW..(slot + 1) * ROW].copy_from_slice(&x);
+            st.ids[slot] = row;
+        }
+        emb.extend_from_slice(&st.cache[slot * ROW..(slot + 1) * ROW]);
+    }
+    if w.has("per_layer_token_embd.scale") {
+        let scale = w.vec("per_layer_token_embd.scale")?;
+        if scale.len() != 1 || !scale[0].is_finite() { return Err(bad("invalid PLE scale")); }
+        for x in &mut emb { *x *= scale[0]; }
+    }
+    Ok(emb)
+}
+
+pub fn step(w: &mut Weights, il: usize, token: usize, hidden: &mut [f32], st: &mut State)
+    -> io::Result<()>
+{
+    if il != 1 { return Ok(()); }
+    if hidden.len() != CHANNELS || token >= 248320 {
+        return Err(bad("wrong PLE input dimensions or token"));
+    }
+    let emb = gather(w, token, st)?;
+    let k = w.mv(&name(il, "ple_key.weight"), &emb)?;
+    let v = w.mv(&name(il, "ple_value.weight"), &emb)?;
+    let gk = w.vec(&name(il, "ple_norm_key.weight"))?;
+    let gq = w.vec(&name(il, "ple_norm_query.weight"))?;
+    let gc = w.vec(&name(il, "ple_norm_conv.weight"))?;
+    let kernel = w.vec(&name(il, "ple_conv1d.weight"))?;
+    if k.len() != CHANNELS || v.len() != WIDTH || gk.len() != CHANNELS ||
+       gq.len() != CHANNELS || gc.len() != CHANNELS || kernel.len() != 4 * CHANNELS {
+        return Err(bad("wrong PLE projection or convolution dimensions"));
+    }
+    let key = grouped(&k, &gk);
+    let query = grouped(hidden, &gq);
+    let inv = 1.0f32 / (WIDTH as f32).sqrt();
+    let mut gated = vec![0.0f32; CHANNELS];
+    for stream in 0..4 {
+        let base = stream * WIDTH;
+        let mut dot = 0.0f64;
+        for i in base..base + WIDTH {
+            dot += (key[i] * query[i]) as f64;
+        }
+        let score = (dot as f32) * inv;
+        if !score.is_finite() { return Err(bad("nonfinite PLE score")); }
+        let mag = score.abs().max(1.0e-6f32).sqrt();
+        let gate = sigmoid_profile(if score > 0.0 { mag } else if score < 0.0 { -mag } else { 0.0 },w.exact_cpu);
+        for i in 0..WIDTH { gated[base + i] = v[i] * gate; }
+    }
+    let normalized = grouped(&gated, &gc);
+    // Oldest to newest, the taps address t-9, t-6, t-3 and t. The kernel
+    // has its four taps contiguous for each channel. Reuse gated for output
+    // so neither history nor the caller's input changes on a failed step.
+    let a = st.cursor * CHANNELS;
+    let b = ((st.cursor + 3) % 9) * CHANNELS;
+    let c = ((st.cursor + 6) % 9) * CHANNELS;
+    for i in 0..CHANNELS {
+        let y = if w.exact_cpu {
+            let taps = [st.history[a + i], st.history[b + i], st.history[c + i], normalized[i]];
+            f32_dot_59b7165::dot4_f16_f32(&kernel[4 * i..4 * i + 4], &taps)?
+        } else {
+            st.history[a + i] * kernel[4 * i]
+              + st.history[b + i] * kernel[4 * i + 1]
+              + st.history[c + i] * kernel[4 * i + 2]
+              + normalized[i] * kernel[4 * i + 3]
+        };
+        let z = hidden[i] + (gated[i] + silu_profile(y, w.exact_cpu));
+        if !z.is_finite() { return Err(bad("nonfinite PLE output")); }
+        gated[i] = z;
+    }
+    hidden.copy_from_slice(&gated);
+    st.history[a..a + CHANNELS].copy_from_slice(&normalized);
+    st.cursor = (st.cursor + 1) % 9;
+    st.older = st.last;
+    st.last = token;
+    Ok(())
+}
+

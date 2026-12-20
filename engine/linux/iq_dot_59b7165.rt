@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+// Portable lane-for-lane emulation of the AVX2 IQ vec_dot paths in
+// ggml-org/llama.cpp 59b716523f1ba73be12a9f0f51eb4c072b7fa523.
+// Reference: ggml/src/ggml-cpu/arch/x86/quants.c, SHA-256
+// 1fcccdd16e4b3a3244e078796aebcd4022380022032c8c2f1ce156e5fa31582c.
+// No C runtime or foreign function is used. The packed activation input must
+// already be Q8_K for IQ1/IQ2, or Q8_0 for IQ4_NL. Keep this opt-in until the
+// actual-DLL fixtures and full forward comparison have passed.
+use std::io;
+use crate::iq_grid;
+
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+fn u16le(x:&[u8],i:usize)->u16{u16::from_le_bytes([x[i],x[i+1]])}
+fn i16le(x:&[u8],i:usize)->i32{(u16le(x,i) as i16) as i32}
+fn u32le(x:&[u8],i:usize)->u32{u32::from_le_bytes([x[i],x[i+1],x[i+2],x[i+3]])}
+fn f32le(x:&[u8],i:usize)->f32{f32::from_bits(u32le(x,i))}
+fn half(bits:u16)->f32{
+ let sign=((bits as u32)&0x8000)<<16;
+ let e=((bits as u32)>>10)&31;let m=(bits as u32)&1023;
+ if e==0{let v=(m as f32)*0.000000059604644775390625;return if sign==0{v}else{-v};}
+ f32::from_bits(sign|((if e==31{255}else{e+112})<<23)|(m<<13))
+}
+fn sum8(x:&[f32;8])->f32{
+ ((x[4]+x[0])+(x[6]+x[2]))+((x[5]+x[1])+(x[7]+x[3]))
+}
+fn parity_signs(v:u32)->u32{v|((v.count_ones()&1)<<7)}
+fn sign_byte(v:i8,negative:bool)->i32{
+ // PSIGNB negates in eight bits, including -128 -> -128.
+ (if negative{v.wrapping_neg()}else{v}) as i32
+}
+fn signed_product(w:i32,v:i8)->i32{
+ if w==0{0}else if w<0{(-w)*sign_byte(v,true)}else{w*(v as i32)}
+}
+fn iq1_value(index:usize,lane:usize)->i32{
+ (((iq_grid::GRID[index]>>(8*lane)) as u8) as i8) as i32
+}
+
+fn dot_iq2(kind:u32,x:&[u8],y:&[u8],n:usize)->f32{
+ let stride=if kind==16{66}else{74};let mut accum=[0.0f32;8];
+ for b in 0..n/256{
+  let xb=&x[b*stride..(b+1)*stride];let yb=&y[b*292..(b+1)*292];
+  let mut sums=[0i32;8];
+  for group in 0..8{
+   let extra=if kind==16{u32le(xb,6+8*group)}else{0};
+   for lane in 0..8{
+    let mut subtotal=0i32;
+    for j in 0..4{
+     let k=4*lane+j;let pack=k/8;let within=k%8;
+     let (code,signs,scale)=if kind==16{
+      (iq_grid::XXS[xb[2+8*group+pack] as usize],parity_signs((extra>>(7*pack))&127),(2*(extra>>28)+1) as i32)
+     }else{
+      let index=u16le(xb,2+8*group+2*pack) as usize;
+      let scale=((xb[66+group]>>(4*(k/16)))&15) as i32;
+      (iq_grid::XS[index&511],parity_signs((index>>9) as u32),2*scale+1)
+     };
+     let magnitude=((code>>(8*within))&255) as i32;
+     let v=sign_byte(yb[4+32*group+k] as i8,signs&(1<<within)!=0);
+     subtotal+=magnitude*v*scale;
+    }
+    sums[lane]+=subtotal;
+   }
+  }
+  let d=half(u16le(xb,0))*f32le(yb,0);
+  for lane in 0..8{accum[lane]=d.mul_add(sums[lane] as f32,accum[lane]);}
+ }
+ 0.125f32*sum8(&accum)
+}
+
+fn dot_iq1_s(x:&[u8],y:&[u8],n:usize)->f32{
+ let mut accum=[0.0f32;8];let mut correction=0.0f32;
+ for b in 0..n/256{
+  let xb=&x[b*50..(b+1)*50];let yb=&y[b*292..(b+1)*292];
+  let mut sums=[0i32;8];let mut offset_sum=0i32;
+  for group in 0..8{
+   let h=u16le(xb,34+2*group) as usize;
+   let scale=(2*((h>>12)&7)+1) as i32;
+   let delta_sign=if h&0x8000!=0{-1}else{1};
+   offset_sum+=(i16le(yb,260+4*group)+i16le(yb,262+4*group))*delta_sign*scale;
+   for lane in 0..8{
+    let mut subtotal=0i32;
+    for j in 0..4{
+     let k=4*lane+j;let pack=k/8;
+     let index=xb[2+4*group+pack] as usize|(((h>>(3*pack))&7)<<8);
+     subtotal+=signed_product(iq1_value(index,k%8),yb[4+32*group+k] as i8);
+    }
+    sums[lane]+=subtotal*scale;
+   }
+  }
+  let d=f32le(yb,0)*half(u16le(xb,0));
+  for lane in 0..8{accum[lane]=d.mul_add(sums[lane] as f32,accum[lane]);}
+  // The reference scalar delta accumulator uses separate multiply/add.
+  correction+=d*(offset_sum as f32);
+ }
+ sum8(&accum)+0.125f32*correction
+}
+
+fn dot_iq1_m(x:&[u8],y:&[u8],n:usize)->f32{
+ let mut accum=[0.0f32;8];let mut delta_accum=[0.0f32;8];
+ for b in 0..n/256{
+  let xb=&x[b*56..(b+1)*56];let yb=&y[b*292..(b+1)*292];
+  let scale_bits=(u16le(xb,48)>>12)|((u16le(xb,50)>>8)&0x00f0)|((u16le(xb,52)>>4)&0x0f00)|(u16le(xb,54)&0xf000);
+  let mut sums=[0i32;8];let mut offset_sums=[0i32;8];
+  for group in 0..8{
+   let scales=u16le(xb,48+2*(group/2)) as usize;
+   for lane in 0..8{
+    let scale=(2*((scales>>(6*(group%2)+3*(lane/4)))&7)+1) as i32;
+    let mut subtotal=0i32;let mut delta_subtotal=0i32;
+    for j in 0..4{
+     let k=4*lane+j;let pack=k/8;
+     let h=(xb[32+2*group+pack/2] as usize)>>(4*(pack%2));
+     let index=xb[4*group+pack] as usize|((h&7)<<8);
+     let v=yb[4+32*group+k] as i8;
+     subtotal+=signed_product(iq1_value(index,k%8),v);
+     delta_subtotal+=sign_byte(v,h&8!=0);
+    }
+    sums[lane]+=subtotal*scale;offset_sums[lane]+=delta_subtotal*scale;
+   }
+  }
+  let d=f32le(yb,0)*half(scale_bits);
+  for lane in 0..8{
+   accum[lane]=d.mul_add(sums[lane] as f32,accum[lane]);
+   delta_accum[lane]=d.mul_add(offset_sums[lane] as f32,delta_accum[lane]);
+  }
+ }
+ sum8(&accum)+0.125f32*sum8(&delta_accum)
+}
+
+const IQ4:[i32;16]=[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+fn iq4_value(x:&[u8],k:usize)->i32{
+ let byte=x[2+k%16];let code=if k<16{byte&15}else{byte>>4};IQ4[code as usize]
+}
+fn dot_iq4_nl(x:&[u8],y:&[u8],n:usize)->f32{
+ let blocks=n/32;let mut even=[0.0f32;8];let mut odd=[0.0f32;8];let mut b=0usize;
+ while b+1<blocks{
+  for which in 0..2{
+   let xb=&x[(b+which)*18..(b+which+1)*18];let yb=&y[(b+which)*34..(b+which+1)*34];
+   let d=half(u16le(yb,0))*half(u16le(xb,0));
+   for lane in 0..8{
+    let mut subtotal=0i32;
+    for j in 0..4{let k=4*lane+j;subtotal+=signed_product(iq4_value(xb,k),yb[2+k] as i8);}
+    if which==0{even[lane]=d.mul_add(subtotal as f32,even[lane]);}
+    else{odd[lane]=d.mul_add(subtotal as f32,odd[lane]);}
+   }
+  }
+  b+=2;
+ }
+ for lane in 0..8{even[lane]+=odd[lane];}
+ let mut result=sum8(&even);
+ if b<blocks{
+  let xb=&x[b*18..(b+1)*18];let yb=&y[b*34..(b+1)*34];
+  let d=half(u16le(yb,0))*half(u16le(xb,0));let mut lo=0i32;let mut hi=0i32;
+  for j in 0..16{
+   lo+=(yb[2+j] as i8) as i32*iq4_value(xb,j);
+   hi+=(yb[18+j] as i8) as i32*iq4_value(xb,j+16);
+  }
+  // Odd block tail is the reference scalar path, not PSIGNB byte negation.
+  result+=d*((lo+hi) as f32);
+ }
+ result
+}
+
+pub fn dot(kind:u32,weights:&[u8],activations:&[u8],n:usize)->io::Result<f32>{
+ let (block,weight_bytes,activation_bytes)=match kind{
+  16=>(256usize,66usize,292usize),17=>(256,74,292),19=>(256,50,292),29=>(256,56,292),20=>(32,18,34),
+  _=>return Err(bad("unsupported IQ integer-dot format")),
+ };
+ if n%block!=0{return Err(bad("IQ dot width is not a complete block"));}
+ let blocks=n/block;
+ if weights.len()!=blocks.checked_mul(weight_bytes).ok_or_else(||bad("IQ weight length overflow"))? ||
+    activations.len()!=blocks.checked_mul(activation_bytes).ok_or_else(||bad("IQ activation length overflow"))?{
+  return Err(bad("IQ dot packed buffer length differs"));
+ }
+ Ok(match kind{
+  16|17=>dot_iq2(kind,weights,activations,n),19=>dot_iq1_s(weights,activations,n),
+  29=>dot_iq1_m(weights,activations,n),_=>dot_iq4_nl(weights,activations,n),
+ })
+}

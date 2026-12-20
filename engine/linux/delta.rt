@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+// Qwen4exp 35B single-sequence Gated Delta Net. One State per recurrent
+// block and sequence. Drop the entire context on any inference failure.
+use super::*;
+
+const D: usize = 128;
+const NK: usize = 16;
+const NV: usize = 32;
+const K: usize = NK * D;
+const V: usize = NV * D;
+const C: usize = 2 * K + V;
+const EPS: f32 = 1.0e-6;
+
+pub struct State {
+    layer: Option<usize>,
+    incomplete: bool,
+    // Each slot holds 8192 unconvolved QKV entries.
+    hist: Vec<f32>,
+    oldest: usize,
+    // [value head, value feature, key feature], contiguous key rows
+    memory: Vec<f32>,
+}
+
+pub fn new() -> State {
+    State { layer: None, incomplete: false, hist: Vec::new(), oldest: 0, memory: Vec::new() }
+}
+
+// Accumulate squared products in double as for the scalar GGML RMS path.
+fn rms_inv(v: &[f32], eps: f32) -> f32 {
+    let mut ss = 0.0f64;
+    for &x in v { ss += (x*x) as f64; }
+    1.0f32 / ((ss / D as f64) as f32 + eps).sqrt()
+}
+
+fn shift(s: &mut State, packed: &[f32], kernel: &[f32], exact: bool) -> Vec<f32> {
+    let a = s.oldest * C;
+    let b = ((s.oldest + 1) % 3) * C;
+    let c = ((s.oldest + 2) % 3) * C;
+    let mut y = vec![0.0f32; C];
+    for j in 0..C {
+        let t = 4*j;
+        let v = s.hist[a+j] * kernel[t]
+              + s.hist[b+j] * kernel[t+1]
+              + s.hist[c+j] * kernel[t+2]
+              + packed[j] * kernel[t+3];
+        s.hist[a+j] = packed[j];
+        y[j] = silu_profile(v, exact);
+    }
+    s.oldest = (s.oldest + 1) % 3;
+    y
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+fn check(x: &[f32], n: usize) -> io::Result<()> {
+    if x.len() != n { return Err(bad("GDN tensor shape mismatch")); }
+    for &v in x {
+        if !v.is_finite() { return Err(bad("non-finite GDN tensor")); }
+    }
+    Ok(())
+}
+
+pub fn step(w: &mut Weights, il: usize, x: &[f32], state: &mut State) -> io::Result<Vec<f32>> {
+    if il >= 40 || il % 4 == 3 || state.layer.is_some_and(|id| id != il) || state.incomplete {
+        return Err(bad("invalid recurrent cache or layer"));
+    }
+    check(x, 2048)?;
+    let qkvz = w.mv(&name(il,"attn_qkv_gate.weight"), x)?;
+    let ba = w.mv(&name(il,"ssm_beta_alpha.weight"), x)?;
+    let kernel = w.vec(&name(il,"ssm_conv1d.weight"))?;
+    let bias = w.vec(&name(il,"ssm_dt.bias"))?;
+    let rate = w.vec(&name(il,"ssm_a"))?;
+    let gamma = w.vec(&name(il,"ssm_norm.weight"))?;
+    check(&qkvz, C+V)?;
+    check(&ba, 2*NV)?;
+    check(&kernel, C*4)?;
+    check(&bias, NV)?;
+    check(&rate, NV)?;
+    check(&gamma, D)?;
+    let cold = state.memory.is_empty();
+    state.layer = Some(il);
+    state.incomplete = true;
+    if cold {
+        state.hist = vec![0.0f32; 3*C];
+        state.memory = vec![0.0f32; V*D];
+    }
+    let mut y = shift(state, &qkvz, &kernel, w.exact_cpu);
+    check(&y, C)?;
+    let scale = 1.0f32 / (D as f32).sqrt();
+    // Q, K only. Match RMS(x, eps/D) followed by the 1/sqrt(D) scale.
+    for i in 0..2*NK {
+        let off = i*D;
+        let norm = rms_inv(&y[off..off+D], EPS / D as f32);
+        if !(norm > 0.0) { return Err(bad("invalid GDN Q/K norm")); }
+        for j in off..off+D { y[j] = (y[j] * norm) * scale; }
+    }
+    let mut out = vec![0.0f32; V];
+    for h in 0..NV {
+        // q/k are tiled in head order: h and h+16 share their inputs.
+        let off = (h % NK)*D;
+        let q = &y[off..off+D];
+        let k = &y[K+off..K+off+D];
+        let base = h*D;
+        let beta = sigmoid_profile(ba[h],w.exact_cpu);
+        let biased=ba[NV+h]+bias[h];
+        let plus=if w.exact_cpu {elementwise_59b7165::softplus(biased)}else{softplus(biased)};
+        let decay=exp_profile(plus*rate[h],w.exact_cpu);
+        if !decay.is_finite() { return Err(bad("non-finite GDN decay")); }
+        for j in base..base+D {
+            let row = &mut state.memory[j*D..(j+1)*D];
+            if w.exact_cpu {
+                // The upstream AVX2 path scales the state first, predicts with
+                // four eight-lane FMA accumulators, then applies a fused update.
+                if !cold { for i in 0..D { row[i] *= decay; } }
+                let pred = if cold { 0.0f32 } else { f32_dot_59b7165::dot(row, k)? };
+                let delta = (y[2*K+j] - pred) * beta;
+                f32_dot_59b7165::mad(row, k, delta)?;
+                out[j] = f32_dot_59b7165::dot(row, q)? * scale;
+            } else {
+                let mut pred = 0.0f32;
+                // Initial memory is zero. Otherwise scale each old row before
+                // predicting V. The two passes share that row in cache.
+                if !cold {
+                    for i in 0..D {
+                        row[i] *= decay;
+                        pred += row[i]*k[i];
+                    }
+                }
+                let delta = (y[2*K+j] - pred) * beta;
+                let mut sum = 0.0f32;
+                for i in 0..D {
+                    row[i] += delta * k[i];
+                    sum += row[i] * q[i];
+                }
+                out[j] = sum * scale;
+            }
+        }
+        let norm = rms_inv(&out[base..base+D], EPS);
+        if !(norm > 0.0) { return Err(bad("invalid GDN output norm")); }
+        for j in base..base+D {
+            out[j] = ((out[j]*norm)*gamma[j-base])*sigmoid_profile(qkvz[C+j],w.exact_cpu);
+        }
+    }
+    check(&out, V)?;
+    let final_out = w.mv(&name(il,"ssm_out.weight"), &out)?;
+    check(&final_out, 2048)?;
+    state.incomplete = false;
+    Ok(final_out)
+}
+

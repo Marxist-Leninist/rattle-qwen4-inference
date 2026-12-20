@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+// Single contiguous text sequence, one independent cache for each full layer.
+// Parameters are for the checked qwen4exp 35B profile. A new prompt needs new().
+use super::*;
+
+const D:usize = 256;
+const Q_HEADS:usize = 16;
+const KV_HEADS:usize = 2;
+const KV:usize = D*KV_HEADS;
+const ROT:usize = 64;
+const TOP_K:usize = 2048;
+const POOL:usize = 4;
+// Every completed 4-token pool fits in the 512-pool budget up to this length.
+// The partial tail always participates. No index weights or pooled keys are
+// needed when every visible pool survives. This is a mask equivalence only.
+pub const MAX_TOKENS:usize = TOP_K + POOL - 1;
+
+pub struct State {
+    layer:Option<usize>,
+    k:Vec<f32>,
+    v:Vec<f32>,
+}
+
+pub fn new()->State {
+    State { layer:None, k:Vec::new(), v:Vec::new() }
+}
+
+fn check(x:&[f32], n:usize)->io::Result<()> {
+    if x.len()!=n || x.iter().any(|v| !v.is_finite()) {
+        return Err(bad("invalid attention projection or norm"));
+    }
+    Ok(())
+}
+
+// IMRoPE [11,11,10,0] interleaves t,y,x. For a text ID all three
+// coordinates are pos. No pair in these 32 slots selects the fourth axis.
+fn rotation(pos:usize,exact:bool)->[(f32,f32);ROT/2] {
+    let mut table=[(0.0f32,1.0f32);ROT/2];
+    if pos>0 {
+        let mut angle=pos as f32;
+        // round_f32(10_000_000 ^ (-2/64)), repeated in f32 like ggml.
+        let scale=f32::from_bits(0x3f1ab32b);
+        for pair in &mut table {
+            *pair=if exact {crate::platform_trig::sin_cos(angle)}else{angle.sin_cos()};
+            angle*=scale;
+        }
+    }
+    table
+}
+
+fn prepare(head:&mut[f32], gain:&[f32], rot:&[(f32,f32);ROT/2])->io::Result<()> {
+    let mut sum=0.0f64;
+    for j in 0..D {
+        sum+=(head[j]*head[j]) as f64;
+    }
+    if !sum.is_finite(){return Err(bad("non-finite attention RMS"));}
+    let factor=1.0f32/((sum/D as f64) as f32+1.0e-6f32).sqrt();
+    for j in 0..D {
+        head[j]=head[j]*factor*gain[j];
+    }
+    // Split-half pairing within the rotated prefix, leaving 192 channels alone.
+    for j in 0..ROT/2 {
+        let a=head[j];
+        let b=head[j+ROT/2];
+        let (sn,cs)=rot[j];
+        head[j]=a*cs-b*sn;
+        head[j+ROT/2]=a*sn+b*cs;
+    }
+    check(head,D)
+}
+
+pub fn step(w:&mut Weights, il:usize, x:&[f32], state:&mut State)->io::Result<Vec<f32>> {
+    if il>=40 || il%4!=3 || state.layer.is_some_and(|id| id!=il) {
+        return Err(bad("attention cache does not match trunk layer"));
+    }
+    let pos=state.k.len()/KV;
+    if pos>=MAX_TOKENS {
+        return Err(bad("QSA selection required beyond 2051 text tokens"));
+    }
+    check(x,2048)?;
+    let mut qg=w.mv(&name(il,"attn_q.weight"),x)?;
+    let mut k=w.mv(&name(il,"attn_k.weight"),x)?;
+    let v=w.mv(&name(il,"attn_v.weight"),x)?;
+    let q_norm=w.vec(&name(il,"attn_q_norm.weight"))?;
+    let k_norm=w.vec(&name(il,"attn_k_norm.weight"))?;
+    check(&qg,Q_HEADS*2*D)?;
+    check(&k,KV)?;
+    check(&v,KV)?;
+    check(&q_norm,D)?;
+    check(&k_norm,D)?;
+
+    let rot=rotation(pos,w.exact_cpu);
+    for h in 0..KV_HEADS {
+        prepare(&mut k[h*D..(h+1)*D],&k_norm,&rot)?;
+    }
+    let mut y=vec![0.0f32;Q_HEADS*D];
+    let mut scores=vec![0.0f32;pos+1];
+    for h in 0..Q_HEADS {
+        let start=h*2*D;
+        prepare(&mut qg[start..start+D],&q_norm,&rot)?;
+        let q=&qg[start..start+D];
+        let gate=&qg[start+D..start+2*D];
+        let group=(h/(Q_HEADS/KV_HEADS))*D;
+        let out=&mut y[h*D..(h+1)*D];
+        // A singleton softmax is 1. The current key is still cached for later.
+        if pos==0 {
+            out.copy_from_slice(&v[group..group+D]);
+        } else if w.exact_cpu {
+            // Pinned upstream get_n_kv pads cache views to 256 cells. This
+            // changes both the softmax SIMD path and the V dot reduction.
+            let padded=(pos+256)/256*256;
+            let mut logits=vec![f32::NEG_INFINITY;padded];
+            for t in 0..=pos {
+                let key=if t==pos {&k[group..group+D]}
+                        else {&state.k[t*KV+group..t*KV+group+D]};
+                logits[t]=f32_dot_59b7165::dot(key,q)?*0.0625f32;
+            }
+            let mut probability=vec![0.0f32;padded];
+            elementwise_59b7165::softmax(&logits,&mut probability);
+            let mut values=vec![0.0f32;padded];
+            for j in 0..D {
+                for t in 0..=pos {
+                    values[t]=if t==pos {v[group+j]}else{state.v[t*KV+group+j]};
+                }
+                out[j]=f32_dot_59b7165::dot(&values,&probability)?;
+            }
+        } else {
+            let mut peak=f32::NEG_INFINITY;
+            for t in 0..=pos {
+                let key=if t==pos { &k[group..group+D] }
+                        else { &state.k[t*KV+group..t*KV+group+D] };
+                let mut dot=0.0f32;
+                for j in 0..D { dot+=key[j]*q[j]; }
+                if !dot.is_finite(){return Err(bad("non-finite attention score"));}
+                scores[t]=dot*0.0625f32; // 1 / sqrt(256)
+                if scores[t]>peak { peak=scores[t]; }
+            }
+            let mut sum=0.0f64;
+            for e in &mut scores {
+                *e=(*e-peak).exp();
+                sum+=*e as f64;
+            }
+            let inv=1.0f32/(sum as f32);
+            for t in 0..=pos {
+                let value=if t==pos { &v[group..group+D] }
+                          else { &state.v[t*KV+group..t*KV+group+D] };
+                let scale=scores[t]*inv;
+                for j in 0..D { out[j]+=value[j]*scale; }
+            }
+        }
+        for j in 0..D { out[j]*=sigmoid_profile(gate[j],w.exact_cpu); }
+    }
+    check(&y,Q_HEADS*D)?;
+    let result=w.mv(&name(il,"attn_output.weight"),&y)?;
+    check(&result,2048)?;
+    // A failed projection cannot advance the cache.
+    state.k.extend_from_slice(&k);
+    state.v.extend_from_slice(&v);
+    state.layer=Some(il);
+    Ok(result)
+}

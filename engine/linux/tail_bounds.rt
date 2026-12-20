@@ -1,0 +1,74 @@
+// Independently checked arithmetic module used by the guarded raw-tail reader.
+// The proof covers these helpers' arithmetic contracts and typing. It excludes
+// file I/O, metadata, decoding, graph math, and the whole inference executable.
+#[total]
+pub fn physical_prefix(pos:u64,limit:u64,n:u64)->u64
+ requires { pos ≤ 11520258240 × limit ≤ 11520258240 × n ≤ 4194304 }
+ ensures { result ≤ n × result ≤ limit }
+{
+ if pos<limit {
+   let available=limit-pos;
+   if n<available {n}else{available}
+ }else{0}
+}
+#[total]
+pub fn prefix_before_limit(pos:u64,limit:u64,n:u64)->u64
+ requires { pos ≤ limit × limit ≤ 11520258240 × n ≤ 4194304 }
+ ensures { result ≤ n × pos + result ≤ limit }
+{
+ if pos<limit {
+   let available=limit-pos;
+   if n<available {n}else{available}
+ }else{0}
+}
+#[total]
+pub fn prefix_after_limit(pos:u64,limit:u64,n:u64)->u64
+ requires { limit ≤ pos × pos ≤ 11520258240 × n ≤ 4194304 }
+ ensures { result ≡ 0 }
+{
+ if pos<limit {
+   let available=limit-pos;
+   if n<available {n}else{available}
+ }else{0}
+}
+#[total]
+pub fn prefix_fits(pos:u64,limit:u64,n:u64)->u64
+ requires { pos < limit × limit ≤ 11520258240 × n ≤ 4194304 × n ≤ limit - pos }
+ ensures { result ≡ n }
+{
+ if pos<limit {
+   let available=limit-pos;
+   if n<available {n}else{available}
+ }else{0}
+}
+#[total]
+pub fn prefix_crosses(pos:u64,limit:u64,n:u64)->u64
+ requires { pos < limit × limit ≤ 11520258240 × n ≤ 4194304 × limit - pos ≤ n }
+ ensures { result ≡ limit - pos }
+{
+ if pos<limit {
+   let available=limit-pos;
+   if n<available {n}else{available}
+ }else{0}
+}
+#[total]
+pub fn tail_index(pos:u64,limit:u64,logical:u64)->u64
+ requires { limit ≤ logical × pos ≤ logical × logical ≤ 11520258240 }
+ ensures { result ≤ logical - limit }
+{
+ if limit<pos {pos-limit}else{0}
+}
+#[total]
+pub fn split_extra(n:u64,physical:u64)->u64
+ requires { physical ≤ n × n ≤ 4194304 }
+ ensures { result ≤ n × physical + result ≡ n }
+{
+ n-physical
+}
+#[total]
+pub fn tail_copy_end(at:u64,extra:u64,len:u64)->u64
+ requires { at ≤ len × extra ≤ len - at × len ≤ 192 }
+ ensures { result ≡ at + extra × result ≤ len }
+{
+ at+extra
+}

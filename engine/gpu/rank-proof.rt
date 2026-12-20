@@ -1,0 +1,9 @@
+// One challenger. Apply the checked predicate to every challenger.
+// This is integer interval reasoning, not a floating-point error bound.
+#[total]
+pub fn strict_rank(ref_win:u64, ref_other:u64, candidate_win:u64, candidate_other:u64, err:u64)->bool
+ requires { ref_win ≤ 1000000000000 × ref_other ≤ 1000000000000 × candidate_win ≤ 1000000000000 × candidate_other ≤ 1000000000000 × err ≤ 1000000000000 }
+ ensures { result ≡ true → candidate_other < candidate_win }
+{
+ ref_win>ref_other+2*err && candidate_win+err>=ref_win && candidate_other<=ref_other+err
+}

@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+// Optional activation conversion for the default CPU type-traits path in
+// llama.cpp 59b7165 / LM Studio AVX2 2.86.1. Only the explicit diagnostic
+// arithmetic profile enables it; the default inference path is unchanged.
+// Quantizing then dequantizing activations does not reproduce integer vec_dot
+// accumulation, block correction order, FMA, or the reference's SIMD reduction.
+use std::io;
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+
+pub fn activation_type(weight:u32)->io::Result<u32>{
+ match weight {
+   0|1=>Ok(0),30=>Ok(30),8|20=>Ok(8),12|13|16|17|19|29=>Ok(15),
+   _=>Err(bad("unsupported weight type for CPU activation conversion")),
+ }
+}
+
+// Binary32 to binary16, round to nearest/even, with quiet NaN payloads.
+// Used for the Q8_0 block scale; F16 weights themselves select F32 activations.
+pub fn fp16_bits(value:f32)->u16{
+ let bits=value.to_bits();let sign=((bits>>16)&0x8000) as u16;
+ let magnitude=bits&0x7fffffff;let mantissa=bits&0x007fffff;
+ if magnitude>=0x7f800000 {
+   return if mantissa==0 {sign|0x7c00}else{sign|0x7c00|((mantissa>>13) as u16)|0x0200};
+ }
+ let exponent=((magnitude>>23) as i32)-112;
+ if exponent>=31 {return sign|0x7c00;}
+ if exponent<=0 {
+   if exponent < -10 {return sign;}
+   let fraction=mantissa|0x00800000;let shift=(14-exponent) as u32;
+   let base=fraction>>shift;let remainder=fraction&((1u32<<shift)-1);
+   let halfway=1u32<<(shift-1);
+   let rounded=if remainder>halfway || (remainder==halfway && base&1!=0) {base+1}else{base};
+   return sign|rounded as u16;
+ }
+ let base=((exponent as u16)<<10)|((mantissa>>13) as u16);
+ let remainder=mantissa&0x1fff;
+ let rounded=if remainder>0x1000 || (remainder==0x1000 && base&1!=0) {base+1}else{base};
+ sign|rounded
+}
+
+pub fn bf16_bits(value:f32)->u16{
+ let bits=value.to_bits();
+ if bits&0x7fffffff>0x7f800000 {return ((bits>>16)|64) as u16;}
+ (bits.wrapping_add(0x7fff+((bits>>16)&1))>>16) as u16
+}
+
+fn fp16_value(bits:u16)->f32{
+ let sign=((bits as u32)&0x8000)<<16;let e=((bits as u32)>>10)&31;let m=(bits as u32)&1023;
+ if e==0 {let v=(m as f32)*0.000000059604644775390625;return if sign==0{v}else{-v};}
+ f32::from_bits(sign|((if e==31{255}else{e+112})<<23)|(m<<13))
+}
+fn abs(value:f32)->f32{f32::from_bits(value.to_bits()&0x7fffffff)}
+fn nearest_even_i8(value:f32)->i8{
+ // AVX conversion produces INT_MIN for NaN/Inf, then signed saturating packs
+ // produce -128. This can occur when a finite subnormal block overflows id.
+ if !value.is_finite() {return -128;}
+ let a=abs(value);let t=a as i32;let remainder=a-t as f32;
+ let r=if remainder>0.5 || (remainder==0.5 && t&1!=0) {t+1}else{t};
+ let signed=if value<0.0 {-r}else{r};
+ signed.clamp(-128,127) as i8
+}
+fn nearest_q8_k(value:f32)->i32{
+ // This is the exact reference helper, including its f32 rounding point.
+ (((value+12582912.0f32).to_bits()&0x007fffff) as i32)-0x00400000
+}
+
+pub fn packed_len(kind:u32,n:usize)->io::Result<usize>{
+ let (block,bytes)=match kind {0=>(1,4),30=>(1,2),8=>(32,34),15=>(256,292),_=>return Err(bad("unsupported activation type"))};
+ if n%block!=0 {return Err(bad("activation width is not a complete quant block"));}
+ (n/block).checked_mul(bytes).ok_or_else(||bad("activation byte count overflow"))
+}
+
+pub fn quantize(kind:u32,x:&[f32],out:&mut[u8])->io::Result<()>{
+ if out.len()!=packed_len(kind,x.len())? {return Err(bad("wrong activation output length"));}
+ if (kind==8 || kind==15) && x.iter().any(|v|!v.is_finite()) {
+   return Err(bad("quantized activations must be finite"));
+ }
+ if kind==0 {
+   for i in 0..x.len(){out[4*i..4*i+4].copy_from_slice(&x[i].to_bits().to_le_bytes());}
+ }else if kind==30 {
+   for i in 0..x.len(){out[2*i..2*i+2].copy_from_slice(&bf16_bits(x[i]).to_le_bytes());}
+ }else if kind==8 {
+   for b in 0..x.len()/32 {
+     let row=&x[b*32..b*32+32];let dst=&mut out[b*34..b*34+34];let mut maximum=0.0f32;
+     for &v in row {let a=abs(v);if a>maximum{maximum=a;}}
+     let d=maximum/127.0f32;let id=if maximum!=0.0 {127.0f32/maximum}else{0.0};
+     dst[..2].copy_from_slice(&fp16_bits(d).to_le_bytes());
+     for j in 0..32 {dst[j+2]=nearest_even_i8(row[j]*id) as u8;}
+   }
+ }else{
+   for b in 0..x.len()/256 {
+     let row=&x[b*256..b*256+256];let dst=&mut out[b*292..b*292+292];
+     let mut maximum=0.0f32;let mut amax=0.0f32;
+     for &v in row {let a=abs(v);if a>amax{amax=a;maximum=v;}}
+     if amax==0.0 {dst.fill(0);continue;}
+     let iscale=-127.0f32/maximum;
+     for j in 0..256 {dst[j+4]=(nearest_q8_k(iscale*row[j]).min(127) as i8) as u8;}
+     for group in 0..16 {
+       let mut sum=0i32;for j in 0..16 {sum+=(dst[4+16*group+j] as i8) as i32;}
+       dst[260+2*group..262+2*group].copy_from_slice(&(sum as i16).to_le_bytes());
+     }
+     dst[..4].copy_from_slice(&(1.0f32/iscale).to_bits().to_le_bytes());
+   }
+ }
+ Ok(())
+}
+
+pub fn unpack(kind:u32,packed:&[u8],out:&mut[f32])->io::Result<()>{
+ if packed.len()!=packed_len(kind,out.len())? {return Err(bad("wrong packed activation length"));}
+ if kind==0 {
+   for i in 0..out.len(){out[i]=f32::from_bits(u32::from_le_bytes([packed[4*i],packed[4*i+1],packed[4*i+2],packed[4*i+3]]));}
+ }else if kind==30 {
+   for i in 0..out.len(){out[i]=f32::from_bits((u16::from_le_bytes([packed[2*i],packed[2*i+1]]) as u32)<<16);}
+ }else if kind==8 {
+   for b in 0..out.len()/32 {
+     let at=34*b;let d=fp16_value(u16::from_le_bytes([packed[at],packed[at+1]]));
+     for j in 0..32 {out[32*b+j]=d*((packed[at+2+j] as i8) as f32);}
+   }
+ }else{
+   for b in 0..out.len()/256 {
+     let at=292*b;let d=f32::from_bits(u32::from_le_bytes([packed[at],packed[at+1],packed[at+2],packed[at+3]]));
+     for j in 0..256 {out[256*b+j]=d*((packed[at+4+j] as i8) as f32);}
+   }
+ }
+ Ok(())
+}
+
+// Diagnostic/opt-in conversion only. The caller must explicitly choose to use
+// this buffer for a matrix product. Default inference currently never calls it.
+pub fn roundtrip_for_weight(weight:u32,x:&[f32],out:&mut[f32])->io::Result<()>{
+ if out.len()!=x.len(){return Err(bad("wrong activation roundtrip length"));}
+ let kind=activation_type(weight)?;
+ if kind==0 {out.copy_from_slice(x);return Ok(());}
+ let mut packed=vec![0u8;packed_len(kind,x.len())?];
+ quantize(kind,x,&mut packed)?;unpack(kind,&packed,out)
+}

@@ -1,0 +1,3 @@
+LIBRARY iq4-rattle-win
+EXPORTS
+    iq4_value_win64

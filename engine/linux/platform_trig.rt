@@ -1,0 +1,2 @@
+#![dialect(Rust)]
+pub fn sin_cos(x:f32)->(f32,f32){x.sin_cos()}

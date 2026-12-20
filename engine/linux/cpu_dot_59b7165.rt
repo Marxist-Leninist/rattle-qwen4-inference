@@ -1,0 +1,102 @@
+// Isolated SIMD prototype of the pinned Q4_K/Q5_K lane reduction.
+// Not integrated into any engine profile; requires separate parity and performance review.
+// Diagnostic candidate. Actual packed activations are required. The intended
+// backend is AVX2/FMA, without VNNI or AVX512. No runtime call site is enabled
+// here; integration and whole-graph parity are separate checks.
+use std::io;
+use core::simd::{Simd,num::StdFloat};
+fn bad(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+pub fn fma(a:f32,b:f32,c:f32)->f32{a.mul_add(b,c)}
+pub fn sum8(x:&[f32;8])->f32{
+ let a=x[4]+x[0];let b=x[5]+x[1];let c=x[6]+x[2];let d=x[7]+x[3];
+ (a+c)+(b+d)
+}
+fn sum4(x:&[f32;4])->f32{(x[0]+x[2])+(x[1]+x[3])}
+fn u16le(b:&[u8],i:usize)->u16{u16::from_le_bytes([b[i],b[i+1]])}
+fn i16le(b:&[u8],i:usize)->i32{u16le(b,i) as i16 as i32}
+fn f32le(b:&[u8],i:usize)->f32{f32::from_bits(u32::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3]]))}
+fn half(b:u16)->f32{
+ let sign=((b as u32)&0x8000)<<16;let e=((b as u32)>>10)&31;let m=(b as u32)&1023;
+ if e==0 {let v=m as f32*0.000000059604644775390625;return if sign==0{v}else{-v};}
+ f32::from_bits(sign|((if e==31{255}else{e+112})<<23)|(m<<13))
+}
+fn scales(b:&[u8])->([i32;8],[i32;8]){
+ let mut s=[0i32;8];let mut m=[0i32;8];
+ for j in 0..8 {
+   if j<4{s[j]=(b[4+j]&63) as i32;m[j]=(b[8+j]&63) as i32;}
+   else{s[j]=((b[8+j]&15)|((b[j]>>6)<<4)) as i32;m[j]=((b[8+j]>>4)|((b[4+j]>>6)<<4)) as i32;}
+ }
+ (s,m)
+}
+fn q8_pair(x:&[u8],y:&[u8],i:usize)->i32{
+ // AVX2 sign_epi8(abs(x), y) then signed-saturating maddubs. Preserve
+ // the two's-complement -128 negation behavior, including synthetic edges.
+ let mut p=0i32;
+ for j in i..i+2 {
+   let a=x[j] as i8 as i32;let z=y[j] as i8;
+   let b=if a<0{z.wrapping_neg()}else if a==0{0}else{z};
+   p+=(if a<0{-a}else{a})*(b as i32);
+ }
+ p.clamp(-32768,32767)
+}
+fn dot_q8(w:&[u8],a:&[u8],n:usize)->f32{
+ let mut acc=[0.0f32;8];
+ for ib in 0..n/32 {
+   let x=&w[ib*34..ib*34+34];let y=&a[ib*34..ib*34+34];
+   let d=half(u16le(x,0))*half(u16le(y,0));
+   for k in 0..8{let j=2+4*k;let q=q8_pair(x,y,j)+q8_pair(x,y,j+2);acc[k]=fma(d,q as f32,acc[k]);}
+ }
+ sum8(&acc)
+}
+fn dot_k(w:&[u8],a:&[u8],n:usize,q5:bool)->f32{
+ let size=if q5{176}else{144};let qbase=if q5{48}else{16};
+ let mut acc=Simd::<f32,8>::splat(0.0);let mut acc_m=[0.0f32;4];let mut summs=0.0f32;
+ for ib in 0..n/256 {
+   let x=&w[ib*size..(ib+1)*size];let y=&a[ib*292..(ib+1)*292];
+   let d=f32le(y,0)*half(u16le(x,0));let dmin=(-f32le(y,0))*half(u16le(x,2));
+   let (s,m)=scales(x);let mut prod=[0i32;4];
+   for g in 0..8 {let qsum=i16le(y,260+4*g)+i16le(y,262+4*g);prod[g/2]+=m[g]*qsum;}
+   if q5 {let p=prod[0]+prod[1]+prod[2]+prod[3];summs+=dmin*(p as f32);}
+   else {for k in 0..4{acc_m[k]=fma(dmin,prod[k] as f32,acc_m[k]);}}
+   let mut sumi=Simd::<i32,8>::splat(0);
+   for g in 0..8 {
+     let at=qbase+(g/2)*32;
+     let packed=Simd::<u8,32>::from_slice(&x[at..at+32]);
+     let mut q=if g%2==0{packed & Simd::splat(15u8)}else{packed >> Simd::splat(4u8)};
+     if q5 {
+        let hi=Simd::<u8,32>::from_slice(&x[16..48]);
+        q=q|(((hi >> Simd::splat(g as u8)) & Simd::splat(1u8)) << Simd::splat(4u8));
+     }
+     let qa=Simd::<u8,32>::from_slice(&y[4+g*32..36+g*32]).cast::<i8>().cast::<i16>();
+     let products=q.cast::<i16>()*qa;
+     // q<=31 and |qa|<=128. Two/four-product sums fit i16 exactly.
+     // Widen before the <=63 local scale and eight-group accumulation.
+     let pairs=products.swizzle([0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30])
+              +products.swizzle([1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31]);
+     let fours=pairs.swizzle([0,2,4,6,8,10,12,14])+pairs.swizzle([1,3,5,7,9,11,13,15]);
+     sumi=sumi+fours.cast::<i32>()*Simd::splat(s[g]);
+   }
+   acc=Simd::<f32,8>::splat(d).mul_add(sumi.cast::<f32>(),acc);
+ }
+ sum8(&acc.to_array())+(if q5{summs}else{sum4(&acc_m)})
+}
+
+fn bf16(b:&[u8],i:usize)->f32{f32::from_bits((u16le(b,2*i) as u32)<<16)}
+fn dot_bf16(w:&[u8],a:&[u8],n:usize)->f32{
+ let mut acc=[[0.0f32;8];4];let mut i=0usize;
+ while i+32<=n {
+   for k in 0..4{for j in 0..8{let at=i+8*k+j;let p=bf16(w,at)*bf16(a,at);acc[k][j]+=p;}}
+   i+=32;
+ }
+ let mut c=[0.0f32;8];for j in 0..8{c[j]=(acc[0][j]+acc[2][j])+(acc[1][j]+acc[3][j]);}
+ let mut s=sum8(&c) as f64;
+ while i<n{s+=(bf16(w,i)*bf16(a,i)) as f64;i+=1;}
+ s as f32
+}
+pub fn dot(kind:u32,weights:&[u8],activations:&[u8],n:usize)->io::Result<f32>{
+ let (block,wb,ab)=match kind{8=>(32usize,34usize,34usize),12=>(256,144,292),13=>(256,176,292),30=>(1,2,2),_=>return Err(bad("unsupported packed dot type"))};
+ if n%block!=0{return Err(bad("packed dot block mismatch"));}
+ let blocks=n/block;let nw=blocks.checked_mul(wb).ok_or_else(||bad("packed weight length overflow"))?;let na=blocks.checked_mul(ab).ok_or_else(||bad("packed activation length overflow"))?;
+ if weights.len()!=nw || activations.len()!=na{return Err(bad("packed dot byte length mismatch"));}
+ Ok(match kind{8=>dot_q8(weights,activations,n),12=>dot_k(weights,activations,n,false),13=>dot_k(weights,activations,n,true),_=>dot_bf16(weights,activations,n)})
+}

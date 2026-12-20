@@ -1,0 +1,757 @@
+#![dialect(Rust)]
+use std::{fs::File,io::{self,Read,BufReader,Seek,SeekFrom}};
+mod iq_grid;
+mod tail_bounds;
+mod row_partition_bounds;
+mod activation_quant;
+mod elementwise_59b7165;
+mod platform_expf;
+mod platform_logf;
+mod platform_trig;
+mod cpu_dot_59b7165;
+mod iq_dot_59b7165;
+mod f32_dot_59b7165;
+const LIMIT:u64=256*1024*1024;
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+fn invalid()->io::Error{bad("invalid or truncated GGUF")}
+struct Reader{file:BufReader<File>,pos:u64,len:u64}
+impl Reader{
+ fn read(&mut self,b:&mut[u8])->io::Result<()>{
+  let end=self.pos.checked_add(b.len() as u64).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  self.file.read_exact(b)?;self.pos=end;Ok(())
+ }
+ fn skip(&mut self,n:u64)->io::Result<()>{
+  let end=self.pos.checked_add(n).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  if n<=128 { let mut temp=[0u8;128]; self.file.read_exact(&mut temp[..n as usize])?; } else { self.file.seek(SeekFrom::Start(end))?; }
+  self.pos=end;Ok(())
+ }
+ fn u32(&mut self)->io::Result<u32>{let mut b=[0u8;4];self.read(&mut b)?;Ok(u32::from_le_bytes(b))}
+ fn u64(&mut self)->io::Result<u64>{let mut b=[0u8;8];self.read(&mut b)?;Ok(u64::from_le_bytes(b))}
+ fn string(&mut self)->io::Result<String>{
+  let n=self.u64()?;
+  if n>1024*1024{return Err(bad("metadata string too large"));}
+  let mut b=vec![0u8;n as usize];self.read(&mut b)?;String::from_utf8(b).map_err(|_|invalid())
+ }
+ fn skipstring(&mut self)->io::Result<()>{let n=self.u64()?;self.skip(n)}
+ fn value(&mut self,t:u32)->io::Result<()>{
+  if t==8{return self.skipstring();}
+  if t==9{
+   let e=self.u32()?;let n=self.u64()?;
+   if n>16_000_000 || e==9{return Err(bad("unsupported GGUF array"));}
+   if e==8{for _ in 0..n{self.skipstring()?;}return Ok(());}
+   return self.skip(n.checked_mul(scalar_width(e)?).ok_or_else(invalid)?);
+  }
+  self.skip(scalar_width(t)?)
+ }
+}
+fn scalar_width(t:u32)->io::Result<u64>{match t{0|1|7=>Ok(1),2|3=>Ok(2),4|5|6=>Ok(4),10|11|12=>Ok(8),_=>Err(bad("unknown GGUF metadata type"))}}
+fn layout(t:u32)->Option<(u64,u64)>{
+ match t{
+ 0=>Some((1,4)),1=>Some((1,2)),2=>Some((32,18)),3=>Some((32,20)),
+ 6=>Some((32,22)),7=>Some((32,24)),8=>Some((32,34)),9=>Some((32,36)),
+ 10=>Some((256,84)),11=>Some((256,110)),12=>Some((256,144)),
+ 13=>Some((256,176)),14=>Some((256,210)),15=>Some((256,292)),
+ 16=>Some((256,66)),17=>Some((256,74)),18=>Some((256,98)),19=>Some((256,50)),
+ 20=>Some((32,18)),21=>Some((256,110)),22=>Some((256,82)),23=>Some((256,136)),
+ 24=>Some((1,1)),25=>Some((1,2)),26=>Some((1,4)),27|28=>Some((1,8)),
+ 29=>Some((256,56)),30=>Some((1,2)),
+ _=>None}
+}
+struct Tensor {name:String, axes:Vec<u64>,kind:u32,offset:u64,bytes:Option<u64>}
+// For this specific quantization, pin both complete GGUF header regions,
+// including the tokenizer, numeric hyperparameters, all shapes and offsets.
+// CRC is a version check only. The files must come from a trusted source.
+fn crc(bytes:&[u8])->u32{
+ let mut table=[0u32;256];
+ for i in 0..256 {
+    let mut v=i as u32;
+    for _ in 0..8 {v=if v&1==1{(v>>1)^0xedb88320}else{v>>1};}
+    table[i]=v;
+ }
+ let mut v=0xffffffffu32;
+ for &b in bytes {v=(v>>8)^table[((v as u8)^b) as usize];}
+ !v
+}
+fn shard(path:&str,part:usize)->io::Result<(File,Vec<Tensor>,u64)>{
+ let mut f=File::open(path)?;
+ let len=[9752076384u64,11520258240u64][part];
+ let headers=[11006560usize,192usize];
+ let raw=path=="/dev/vda" || path=="/dev/vdb";
+ let size=f.seek(SeekFrom::End(0))?;
+ if size!=len && !(raw && (size==len/512*512 || size==((len+511)/512)*512)) {
+    return Err(bad("shard length mismatch"));
+ }
+ let visible=size.min(len);
+ f.seek(SeekFrom::Start(0))?;
+ let mut head=vec![0u8;headers[part]];
+ f.read_exact(&mut head)?;
+ if crc(&head)!=[26714153u32,2439418200u32][part]{return Err(bad("different GGUF header or wrong shard order"));}
+ drop(head);
+ f.seek(SeekFrom::Start(0))?;
+ let mut r=Reader{file:BufReader::new(f),pos:0,len};
+ let mut magic=[0u8;4];r.read(&mut magic)?;if magic!=[71,71,85,70]{return Err(bad("not a little-endian GGUF"));}
+ let version=r.u32()?;if version!=3 && version!=2{return Err(bad("unsupported GGUF version or byte order"));}
+ let nt=r.u64()?;let nm=r.u64()?;
+ if nt>100_000 || nm>100_000{return Err(bad("GGUF index exceeds inspector limits"));}
+ let mut align=32u64;let mut arch=String::new();let mut split_no=None;let mut split_count=None;let mut split_tensors=None;
+ let mut metadata_keys=std::collections::BTreeSet::new();
+ for _ in 0..nm{
+  let k=r.string()?;let t=r.u32()?;
+  match k.as_str(){
+   "general.architecture" if t==8=>{arch=r.string()?;},
+   "general.alignment" if t==4=>{align=r.u32()? as u64;},
+   "split.no"|"split.count" if t==2=>{
+    let mut bytes=[0u8;2];r.read(&mut bytes)?;let v=u16::from_le_bytes(bytes);
+    if k=="split.no"{split_no=Some(v);}else{split_count=Some(v);}
+   },
+   "split.tensors.count" if t==5=>{split_tensors=Some(r.u32()?);},
+   "general.architecture"|"general.alignment"|"split.no"|"split.count"|"split.tensors.count"=>return Err(bad("unexpected type for required metadata")),
+   _=>{r.value(t)?;}
+  }
+  if !metadata_keys.insert(k){return Err(bad("duplicate metadata key"));}
+ }
+ if align==0 || align>1_048_576 || align&(align-1)!=0{return Err(bad("invalid GGUF alignment"));}
+ let mut tt=Vec::new();let mut names=std::collections::BTreeSet::new();
+ for _ in 0..nt{
+  let name=r.string()?;
+  if !names.insert(name.clone()){return Err(bad("duplicate tensor name"));}
+  let ndim=r.u32()?;if ndim==0 || ndim>4{return Err(bad("invalid tensor dimensions"));}
+  let mut axes=Vec::new();for _ in 0..ndim{let a=r.u64()?;if a==0{return Err(invalid());}axes.push(a);}
+  let kind=r.u32()?;let offset=r.u64()?;
+  if offset%align!=0{return Err(bad("unaligned tensor offset"));}
+  let bytes=match layout(kind){Some((block,bsize))=>{
+   if axes[0]%block!=0{return Err(bad("row width not a multiple of quant block size"));}
+   let mut acc=(axes[0]/block).checked_mul(bsize).ok_or_else(invalid)?;
+   for i in 1..axes.len(){acc=acc.checked_mul(axes[i]).ok_or_else(invalid)?;}
+   Some(acc)
+  },None=>None};
+  tt.push(Tensor{name,axes,kind,offset,bytes});
+ }
+ let start=r.pos.checked_add(align-1).ok_or_else(invalid)?/align*align;
+ if start>len{return Err(invalid());}
+ tt.sort_by_key(|v|v.offset);
+ for i in 0..tt.len(){
+  let v=&tt[i];let a=start.checked_add(v.offset).ok_or_else(invalid)?;
+  if a>=len{return Err(invalid());}
+  let end=match v.bytes{Some(b)=>a.checked_add(b).ok_or_else(invalid)?,None=>a};
+  if end>len{return Err(bad("tensor extends beyond file"));}
+  if i+1<tt.len(){let next=start.checked_add(tt[i+1].offset).ok_or_else(invalid)?;
+   if next<=a || next<end{return Err(bad("overlapping tensors"));}
+  }
+ }
+
+ if version!=3 || nt!=[911,1][part] || 
+    (part==0 && arch!="qwen4exp") || (part==1 && !arch.is_empty() && arch!="qwen4exp") ||
+    split_count!=Some(2) || split_no!=Some(part as u16) || split_tensors!=Some(912) ||
+    start!=headers[part] as u64 {return Err(bad("incorrect shard inventory"));}
+ for v in &mut tt {
+    v.offset+=start;
+    let _=v.bytes.ok_or_else(invalid)?;
+ }
+ Ok((r.file.into_inner(),tt,visible))
+}
+fn half(b:u16)->f32 {
+ let hi=((b as u32)&0x8000)<<16;
+ let exp=((b as u32)>>10)&31;let f=(b as u32)&1023;
+ if exp==0{
+  let v=(f as f32)*0.000000059604644775390625;
+  return if hi==0{v}else{-v};
+ }
+ let e=if exp==31{255}else{exp+112};
+ f32::from_bits(hi|(e<<23)|(f<<13))
+}
+fn sign_mask(v:u32)->u32{
+ let parity=(v.count_ones()&1)<<7;
+ v|parity
+}
+fn little16(b:&[u8],i:usize)->u16{u16::from_le_bytes([b[i],b[i+1]])}
+fn little32(b:&[u8],i:usize)->u32{u32::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3]])}
+fn unpack(kind:u32, b:&[u8], out:&mut [f32])->io::Result<()>{
+ let (n,p)=layout(kind).ok_or_else(invalid)?;
+ if b.len()!=p as usize || out.len()!=n as usize {return Err(bad("wrong packed block length"));}
+ if kind==0{out[0]=f32::from_le_bytes([b[0],b[1],b[2],b[3]]);return Ok(());}
+ if kind==30{out[0]=f32::from_bits((u16::from_le_bytes([b[0],b[1]]) as u32)<<16);return Ok(());}
+ let d=half(u16::from_le_bytes([b[0],b[1]]));
+ if kind==1{out[0]=d;return Ok(());}
+ if kind!=2 && kind!=8 && kind!=19 && kind!=20 && kind!=12 && kind!=13 && kind!=16 && kind!=17 && kind!=29{return Err(bad("decoder not implemented for this quant type"));}
+ 
+ if kind==2{
+  for j in 0..16{
+   let x=b[2+j];out[j]=d*((x&15) as f32-8.);out[16+j]=d*((x>>4) as f32-8.);
+  }
+ }else if kind==12 || kind==13{
+  let min=half(u16::from_le_bytes([b[2],b[3]]));
+  let qstart=if kind==12{16}else{48};
+  for group in 0..8{
+   let scale=if group<4{b[4+group]&63}else{(b[8+group]&15)|((b[group]>>6)<<4)};
+   let offset=if group<4{b[8+group]&63}else{(b[8+group]>>4)|((b[4+group]>>6)<<4)};
+   let dm=d*scale as f32;
+   let mm=min*offset as f32;
+   for j in 0..32{
+    let q=b[qstart+32*(group/2)+j];
+    let lower=if group%2==0{q&15}else{q>>4};
+    let high=if kind==13 && b[16+j]&(1u8<<group)!=0{16}else{0};
+    out[group*32+j]=dm*((lower|high) as f32)-mm;
+   }
+  }
+ }else if kind==29{
+  let d_bits=(little16(b,48)>>12)|((little16(b,50)>>8)&0xF0)|((little16(b,52)>>4)&0xF00)|(little16(b,54)&0xF000);
+  let block_scale=half(d_bits);
+  for group in 0..8{
+   let scales=little16(b,48+2*(group/2)) as usize;
+   for pack in 0..4{
+    let qh=(b[32+2*group+pack/2] as usize)>>(4*(pack%2));
+    let ix=b[4*group+pack] as usize|((qh&7)<<8);
+    let delta=if qh&8==0{0.125f32}else{-0.125f32};
+    let local=(scales>>(6*(group%2)+3*(pack/2)))&7;
+    let scale=block_scale*(2*local+1) as f32;
+    let code=iq_grid::GRID[ix];
+    for j in 0..8{
+     let signed=((code>>(8*j)) as u8) as i8;
+     out[32*group+8*pack+j]=scale*(signed as f32+delta);
+    }
+   }
+  }
+ }else if kind==16 || kind==17{
+  for group in 0..8{
+   let extra=if kind==16{little32(b,6+group*8)}else{0};
+   for pack in 0..4{
+    let (code,sign,scale)=if kind==16{
+     (iq_grid::XXS[b[2+8*group+pack] as usize],sign_mask((extra>>(7*pack))&127),extra>>28)
+    }else{
+     let i=little16(b,2+8*group+2*pack) as usize;
+     (iq_grid::XS[i&511],sign_mask((i>>9) as u32),((b[66+group]>>(4*(pack/2)))&15) as u32)
+    };
+    let scale=d*(0.5+scale as f32)*0.25;
+    for j in 0..8{
+     let v=((code>>(8*j)) as u8) as f32;
+     let sign=if sign&(1<<j)==0{1.}else{-1.};
+     out[32*group+8*pack+j]=scale*v*sign;
+    }
+   }
+  }
+ }else if kind==20{
+  let n=[-127i8,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+  for j in 0..16{
+   let x=b[2+j];out[j]=d*n[(x&15) as usize] as f32;out[16+j]=d*n[(x>>4) as usize] as f32;
+  }
+ }else if kind==8{
+  for j in 0..32{out[j]=d*((b[2+j] as i8) as f32);}
+ }else{
+  for group in 0..8{
+   let h=u16::from_le_bytes([b[34+2*group],b[35+2*group]]) as usize;
+   let delta=if h&0x8000!=0{-0.125f32}else{0.125f32};
+   let scale=d*(2*((h>>12)&7)+1) as f32;
+   for pack in 0..4{
+    let i=(b[2+4*group+pack] as usize)|(((h>>(3*pack))&7)<<8);
+    let code=iq_grid::GRID[i];
+    for j in 0..8{
+     let signed=((code>>(8*j)) as u8) as i8;
+     out[32*group+8*pack+j]=scale*((signed as f32)+delta);
+    }
+   }
+  }
+ }
+ Ok(())
+}
+
+mod attn;
+mod delta;
+mod ffn;
+mod ple;
+use std::collections::BTreeMap;
+use std::time::Instant;
+use std::io::Write;
+
+// Exact partial sectors captured read-only from the two pinned MSI GGUF files.
+// SHA256 shard1 tail: 346a6527457c2e22439b0c90ad0c61ffe311a936b4e42c3124620b8d594bd416
+// SHA256 shard2 tail: 0312de74dd35fc1b12d8aa650ed0c439be49ce8c954444be671f3ab93275a03a
+// Runtime compares every byte against these constants, stronger than a digest-only check.
+const RAW_TAIL_0: [u8;96] = [246,70,192,185,147,124,227,8,108,236,127,209,231,157,15,72,246,202,238,6,162,94,88,149,95,8,24,196,95,71,230,46,188,166,89,9,52,51,152,231,230,227,210,9,50,11,178,138,212,55,69,139,130,166,22,101,72,139,230,161,167,138,44,94,114,144,59,116,139,168,140,214,186,101,107,98,105,59,229,8,185,189,220,220,126,171,153,90,160,161,197,134,220,199,8,241];
+const RAW_TAIL_1: [u8;192] = [138,9,86,181,219,135,35,118,155,102,198,192,95,11,182,216,154,178,127,88,190,137,66,78,146,121,46,189,128,194,211,139,151,116,9,85,188,121,172,131,234,148,99,94,148,89,26,4,160,9,7,94,97,187,188,106,73,106,217,73,69,71,160,29,215,75,29,13,104,166,119,200,181,215,119,165,165,93,121,86,170,112,69,100,215,9,94,220,67,18,49,204,206,109,165,108,3,231,50,60,239,205,35,139,120,196,89,123,90,194,8,231,66,60,33,126,44,187,59,107,71,12,190,227,166,149,121,158,105,203,150,170,157,249,81,125,159,117,98,11,71,106,135,180,117,217,145,133,132,4,23,199,67,233,253,133,27,11,145,107,59,6,116,187,28,215,137,98,63,45,206,219,107,44,88,138,150,171,73,186,179,9,26,199,253,79,91,100,99,194,73,135];
+fn validate_raw_tail(part:usize,bytes:&[u8])->io::Result<()>{
+ let expected:&[u8]=match part {0=>&RAW_TAIL_0,1=>&RAW_TAIL_1,_=>return Err(invalid())};
+ if bytes!=expected {return Err(bad("raw GGUF tail does not match exact pinned bytes"));}
+ Ok(())
+}
+fn raw_tail_path(path:&str)->String{
+ match path {
+   "/dev/vda"=>String::from("/model-tails/vda.tail"),
+   "/dev/vdb"=>String::from("/model-tails/vdb.tail"),
+   _=>format!("{}.tail",path),
+ }
+}
+fn read_raw_tail(path:&str,part:usize,visible:u64,logical:u64)->io::Result<Vec<u8>>{
+ if visible==logical {return Ok(Vec::new());}
+ let n=logical.checked_sub(visible).ok_or_else(invalid)?;
+ if n!=[96u64,192u64][part] {return Err(bad("unexpected missing raw sector extent"));}
+ let sidecar=raw_tail_path(path);
+ let mut f=match File::open(&sidecar) {
+   Ok(f)=>f,
+   Err(e)=>{
+     if e.kind()==io::ErrorKind::NotFound {
+       eprintln!("coverage warning: {} is missing; raw shard tail accesses remain unavailable",sidecar);
+       return Ok(Vec::new());
+     }
+     return Err(e);
+   }
+ };
+ if f.seek(SeekFrom::End(0))?!=n {return Err(bad("wrong raw GGUF tail sidecar length"));}
+ f.seek(SeekFrom::Start(0))?;
+ let mut bytes=vec![0u8;n as usize];f.read_exact(&mut bytes)?;
+ validate_raw_tail(part,&bytes)?;
+ Ok(bytes)
+}
+
+#[derive(Clone,Copy)]
+struct Shape {
+ file:usize, start:u64, cols:usize, rows:usize, planes:usize,
+ stride:usize, block:usize, packed:usize, kind:u32
+}
+struct Weights {
+ files:Vec<File>, limit:Vec<u64>, logical:Vec<u64>, tails:Vec<Vec<u8>>, cursor:Vec<u64>, idx:BTreeMap<String,Shape>,
+ buf:Vec<u8>, bytes:u64, threads:usize, fused:bool, activation_quantized:bool, exact_cpu:bool
+}
+fn decode(kind:u32, b:&[u8], out:&mut [f32], block:usize, packed:usize)->io::Result<()>{
+ let (n,p)=layout(kind).ok_or_else(invalid)?;
+ if block!=n as usize || packed!=p as usize || block==0 || out.len()%block!=0 {return Err(bad("wrong quantized row layout"));}
+ let needed=(out.len()/block).checked_mul(packed).ok_or_else(invalid)?;
+ if b.len()!=needed {return Err(bad("wrong packed row length"));}
+ if kind==0 {
+    for i in 0..out.len() {out[i]=f32::from_bits(little32(b,i*4));}
+ } else if kind==30 {
+    for i in 0..out.len() {out[i]=f32::from_bits((little16(b,i*2) as u32)<<16);}
+ } else if kind==1 {
+    for i in 0..out.len() {out[i]=half(little16(b,i*2));}
+ } else {
+    let n=out.len()/block;
+    for i in 0..n {
+        unpack(kind,&b[i*packed..(i+1)*packed],&mut out[i*block..(i+1)*block])?;
+    }
+ }
+ Ok(())
+}
+
+impl Weights {
+ fn open(a:&str,b:&str,threads:usize,fused:bool,activation_quantized:bool,exact_cpu:bool)->io::Result<Weights>{
+    if activation_quantized && exact_cpu{return Err(bad("incompatible arithmetic profile flags"));}
+    let mut w=Weights{files:Vec::new(),limit:Vec::new(),logical:Vec::new(),tails:Vec::new(),cursor:Vec::new(),idx:BTreeMap::new(),buf:vec![0u8;4194304],bytes:0,threads,fused,activation_quantized,exact_cpu};
+    for i in 0..2 {
+        let path=if i==0 {a}else{b};
+        let (f,ts,lim)=shard(path,i)?;
+        let logical=[9752076384u64,11520258240u64][i];
+        let tail=read_raw_tail(path,i,lim,logical)?;
+        w.files.push(f);
+        w.limit.push(lim);
+        w.logical.push(logical);w.tails.push(tail);w.cursor.push(0);
+        for t in ts {
+            let (q,p)=layout(t.kind).ok_or_else(invalid)?;
+            let cols=t.axes[0] as usize;
+            let rows=if t.axes.len()>1 {t.axes[1] as usize} else {1};
+            let planes=if t.axes.len()>2 {t.axes[2] as usize} else {1};
+            if t.axes.len()>3 || cols>8192 || rows>160003584 || planes>256 {return Err(invalid());}
+            let s=Shape{file:i,start:t.offset,cols,rows,planes,stride:cols/(q as usize)*(p as usize),
+                        block:q as usize,packed:p as usize,kind:t.kind};
+            if w.idx.insert(t.name,s).is_some(){return Err(bad("duplicate tensor across shards"));}
+        }
+    }
+    if w.idx.len()!=912 {return Err(bad("missing tensor"));}
+    Ok(w)
+ }
+ fn has(&self,key:&str)->bool{self.idx.contains_key(key)}
+ fn lookup(&self,key:&str)->io::Result<Shape>{
+    match self.idx.get(key) {
+      Some(s)=>Ok(*s),None=>{eprintln!("missing {}",key);Err(invalid())}
+    }
+ }
+ fn position(&mut self,s:Shape,first:usize,count:usize)->io::Result<()>{
+    let rows=s.rows.checked_mul(s.planes).ok_or_else(invalid)?;
+    if count==0 || first>=rows || count>rows-first || s.file>=self.files.len() {return Err(bad("invalid tensor span"));}
+    let skip=first.checked_mul(s.stride).ok_or_else(invalid)?;
+    let size=count.checked_mul(s.stride).ok_or_else(invalid)?;
+    let pos=s.start.checked_add(skip as u64).ok_or_else(invalid)?;
+    let end=pos.checked_add(size as u64).ok_or_else(invalid)?;
+    if end>self.logical[s.file] {return Err(bad("tensor span exceeds logical shard"));}
+    if end>self.limit[s.file] && self.tails[s.file].len() as u64!=self.logical[s.file]-self.limit[s.file] {
+       return Err(bad("unavailable partial sector: exact tail sidecar required"));
+    }
+    self.files[s.file].seek(SeekFrom::Start(pos.min(self.limit[s.file])))?;
+    self.cursor[s.file]=pos;
+    Ok(())
+ }
+ fn fetch(&mut self,s:Shape,n:usize)->io::Result<()> {
+    if s.file>=self.files.len() || n>self.buf.len() || n>4194304 {return Err(bad("invalid fetch size"));}
+    let pos=self.cursor[s.file];let limit=self.limit[s.file];let logical=self.logical[s.file];
+    if logical>11520258240 || limit>logical || pos>logical {return Err(bad("invalid raw shard bounds"));}
+    let end=pos.checked_add(n as u64).ok_or_else(invalid)?;
+    if end>logical {return Err(bad("fetch exceeds logical shard"));}
+    // Calls use the exact separately checked arithmetic helper source. The
+    // executable and its I/O callers remain an --unproved build.
+    let physical=tail_bounds::physical_prefix(pos,limit,n as u64) as usize;
+    if physical>n {return Err(bad("invalid physical prefix"));}
+    let extra=tail_bounds::split_extra(n as u64,physical as u64) as usize;
+    let tail_at=tail_bounds::tail_index(pos,limit,logical) as usize;
+    let tail_len=self.tails[s.file].len();
+    let tail_end=if extra>0 {
+       if tail_len>192 || tail_at>tail_len || extra>tail_len-tail_at {
+          return Err(bad("unavailable partial sector: exact tail sidecar required"));
+       }
+       tail_bounds::tail_copy_end(tail_at as u64,extra as u64,tail_len as u64) as usize
+    }else{0};
+    if physical>0 {self.files[s.file].read_exact(&mut self.buf[..physical])?;}
+    if extra>0 {self.buf[physical..n].copy_from_slice(&self.tails[s.file][tail_at..tail_end]);}
+    self.cursor[s.file]=end;
+    self.bytes=self.bytes.checked_add(n as u64).ok_or_else(invalid)?;
+    Ok(())
+ }
+ fn read_rows(&mut self,s:Shape,first:usize,n:usize)->io::Result<Vec<f32>>{
+    if s.planes!=1 || n*s.cols>65536 {return Err(bad("wrong vector shape"));}
+    self.position(s,first,n)?;
+    self.fetch(s,n*s.stride)?;
+    let mut y=vec![0.0f32;n*s.cols];
+    decode(s.kind,&self.buf[..n*s.stride],&mut y,s.block,s.packed)?;
+    finite(&y)?;
+    Ok(y)
+ }
+ fn vec(&mut self,key:&str)->io::Result<Vec<f32>>{
+    let s=self.lookup(key)?;
+    self.read_rows(s,0,s.rows)
+ }
+ fn row(&mut self,key:&str,id:usize)->io::Result<Vec<f32>>{
+    let s=self.lookup(key)?;
+    self.read_rows(s,id,1)
+ }
+ fn mv(&mut self,key:&str,x:&[f32])->io::Result<Vec<f32>>{
+    let s=self.lookup(key)?;
+    if s.planes!=1 {return Err(bad("expected dense matrix"));}
+    self.mat(s,0,x)
+ }
+ fn expert(&mut self,key:&str,e:usize,x:&[f32])->io::Result<Vec<f32>>{
+    let s=self.lookup(key)?;
+    if s.planes!=256 || e>=256 {return Err(bad("invalid expert plane"));}
+    self.mat(s,e,x)
+ }
+ fn mat(&mut self,s:Shape,e:usize,x:&[f32])->io::Result<Vec<f32>>{
+    if s.cols!=x.len() || s.rows>248320 || s.stride>self.buf.len(){return Err(bad("wrong matrix shape"));}
+    // One conversion per matrix invocation, shared by every row and worker.
+    // F32 and F16 weight traits retain the original F32 activation buffer.
+    let mut packed_activation=Vec::new();
+    if self.exact_cpu && s.kind!=0 && s.kind!=1 {
+        let kind=activation_quant::activation_type(s.kind)?;
+        packed_activation=vec![0u8;activation_quant::packed_len(kind,x.len())?];
+        activation_quant::quantize(kind,x,&mut packed_activation)?;
+    }
+    let mut rounded=Vec::new();
+    if self.activation_quantized && s.kind!=0 && s.kind!=1 {
+        rounded=vec![0.0f32;x.len()];
+        activation_quant::roundtrip_for_weight(s.kind,x,&mut rounded)?;
+    }
+    let x=if rounded.is_empty(){x}else{&rounded[..]};
+    self.position(s,e*s.rows,s.rows)?;
+    let mut y=vec![0.0f32;s.rows];
+    
+    let mut first=0;
+    while first<s.rows {
+        let n=(self.buf.len()/s.stride).min(s.rows-first);
+        self.fetch(s,n*s.stride)?;
+        let nt=if n*s.cols>=524288 {self.threads}else{1};
+        if self.exact_cpu {
+            rows_exact(s,&self.buf[..n*s.stride],x,&packed_activation,&mut y[first..first+n],nt)?;
+        } else {
+        rows(s,&self.buf[..n*s.stride],x,&mut y[first..first+n],nt,self.fused)?;
+        }
+        first+=n;
+    }
+    finite(&y)?;
+    Ok(y)
+ }
+}
+
+// Fuse Q4_K and Q5_K unpacking into the scalar dot product. Preserve
+// column order and the rounding points in the original packed decoder.
+fn k_dot(b:&[u8],x:&[f32],q5:bool)->f32{
+ let mut sum=0.0f32;
+ let size=if q5{176}else{144};
+ let base=if q5{48}else{16};
+ for n in 0..x.len()/256{
+    let blk=&b[n*size..(n+1)*size];
+    let d=half(little16(blk,0));
+    let off=half(little16(blk,2));
+    for g in 0..8{
+        let scale=if g<4 {blk[4+g]&63} else {(blk[8+g]&15)|((blk[g]>>6)<<4)};
+        let bias=if g<4 {blk[8+g]&63} else {(blk[8+g]>>4)|((blk[4+g]>>6)<<4)};
+        let dm=d*scale as f32;
+        let mm=off*bias as f32;
+        let at=32*(g/2)+base;
+        let qs=&blk[at..at+32];
+        let start=n*256+32*g;
+        let xs=&x[start..start+32];
+        let shift=(g%2)*4;
+        if q5 {
+            let hi=&blk[16..48];
+            for j in 0..32 {
+                let q=((qs[j]>>shift)&15)|(((hi[j]>>g)&1)<<4);
+                sum+=(dm*(q as f32)-mm)*xs[j];
+            }
+        } else {
+            for j in 0..32 {
+                let q=(qs[j]>>shift)&15;
+                sum+=(dm*(q as f32)-mm)*xs[j];
+            }
+        }
+    }
+ }
+ sum
+}
+// Partition rows only. Each worker owns a disjoint output slice. Its
+// input is the corresponding span of one immutable packed tile.
+fn rows(s:Shape,b:&[u8],x:&[f32],y:&mut[f32],nt:usize,fused:bool)->io::Result<()>{
+ if nt>1 && y.len()>=nt {
+    let left=nt/2;
+    let mid=y.len()*left/nt;
+    let (a,c)=b.split_at(mid*s.stride);
+    let (u,v)=y.split_at_mut(mid);
+    let (l,r)=std::thread::join(||rows(s,a,x,u,left,fused),||rows(s,c,x,v,nt-left,fused));
+    l?;
+    return r;
+ }
+ if fused && (s.kind==12 || s.kind==13) {
+    for i in 0..y.len() {
+        y[i]=k_dot(&b[i*s.stride..(i+1)*s.stride],x,s.kind==13);
+    }
+    return Ok(());
+ }
+ let mut row=vec![0.0f32;s.cols];
+ for r in 0..y.len() {
+    decode(s.kind,&b[r*s.stride..(r+1)*s.stride],&mut row,s.block,s.packed)?;
+    let mut z=0.0f32;
+    for j in 0..s.cols {z+=row[j]*x[j];}
+    y[r]=z;
+ }
+ Ok(())
+}
+
+// The exact CPU diagnostic shares one packed activation across all rows.
+// Partition rows as in the established path; each worker owns its output.
+fn rows_exact(s:Shape,b:&[u8],x:&[f32],activation:&[u8],y:&mut[f32],nt:usize)->io::Result<()>{
+ let row_count=y.len();
+ let bytes=s.stride.checked_mul(row_count).ok_or_else(invalid)?;
+ // These explicit guards establish the checked helper contracts at this boundary.
+ if row_count>248320 || s.stride==0 || s.stride>4194304 || bytes>4194304 {return Err(bad("exact row tile exceeds proved bounds"));}
+ if b.len()!=bytes || x.len()!=s.cols || nt==0 || nt>8{return Err(bad("wrong exact row span"));}
+ let expected=if s.kind==0 || s.kind==1{0}else{activation_quant::packed_len(activation_quant::activation_type(s.kind)?,s.cols)?};
+ if activation.len()!=expected{return Err(bad("wrong exact activation span"));}
+ if nt>1 && y.len()>=nt {
+    let left=row_partition_bounds::worker_left(nt as u64) as usize;
+    let right=row_partition_bounds::worker_right(nt as u64,left as u64) as usize;
+    let mid=row_partition_bounds::row_mid(row_count as u64,nt as u64) as usize;
+    let byte_mid=row_partition_bounds::byte_offset(row_count as u64,s.stride as u64,mid as u64) as usize;
+    let (a,c)=b.split_at(byte_mid);let (u,v)=y.split_at_mut(mid);
+    let (l,r)=std::thread::join(||rows_exact(s,a,x,activation,u,left),||rows_exact(s,c,x,activation,v,right));
+    l?;return r;
+ }
+ for r in 0..y.len() {
+    let start=row_partition_bounds::byte_offset(row_count as u64,s.stride as u64,r as u64) as usize;
+    let end=row_partition_bounds::row_end(row_count as u64,s.stride as u64,r as u64) as usize;
+    let row=&b[start..end];
+    y[r]=match s.kind {
+       0=>f32_dot_59b7165::dot_f32(row,x)?,
+       1=>f32_dot_59b7165::dot_f16(row,x)?,
+       8|12|13|30=>cpu_dot_59b7165::dot(s.kind,row,activation,s.cols)?,
+       16|17|19|20|29=>iq_dot_59b7165::dot(s.kind,row,activation,s.cols)?,
+       _=>return Err(bad("unsupported exact CPU dot type")),
+    };
+ }
+ Ok(())
+}
+
+fn parse_arithmetic_profile(profile:&str)->io::Result<(bool,bool)>{
+ match profile {
+   "decoded-f32"=>Ok((false,false)),
+   "activation-quantized-59b7165-avx2-diagnostic"=>Ok((true,false)),
+   "ggml-cpu-59b7165-avx2-fma-portable-math"=>Ok((false,true)),
+   _=>Err(bad("unsupported Q4_ARITHMETIC_PROFILE")),
+ }
+}
+fn write_arithmetic_profile(dir:&str,profile:&str)->io::Result<()>{
+ let _=parse_arithmetic_profile(profile)?;
+ if dir=="-"{return Ok(());}
+ std::fs::create_dir_all(dir)?;
+ let mut file=File::create(format!("{}/engine-arithmetic.json",dir))?;
+ file.write_all(format!("{{\"engine\":{{\"arithmetic_profile\":\"{}\"}}}}\n",profile).as_bytes())
+}
+
+const H:usize=2048;
+const STREAMS:usize=4;
+const WIDE:usize=H*STREAMS;
+const DEPTH:usize=40;
+const VOCAB:usize=248320;
+fn finite(x:&[f32])->io::Result<()>{
+ if x.iter().any(|t|!t.is_finite()){return Err(bad("non-finite activation"));}
+ Ok(())
+}
+fn name(il:usize,s:&str)->String {format!("blk.{}.{}",il,s)}
+fn sigmoid(x:f32)->f32 {1.0/(1.0+(-x).exp())}
+fn exp_profile(x:f32,exact:bool)->f32 {if exact {platform_expf::expf(x)}else{x.exp()}}
+fn sigmoid_profile(x:f32,exact:bool)->f32 {if exact {1.0/(1.0+platform_expf::expf(-x))}else{sigmoid(x)}}
+fn silu(x:f32)->f32 {x*sigmoid(x)}
+fn silu_profile(x:f32,exact:bool)->f32 {if exact {elementwise_59b7165::silu_lane(x)}else{silu(x)}}
+fn trace_ids(il:usize,ids:&[usize]) {println!("route {} {:?}",il,ids);}
+fn grouped(x:&[f32],g:&[f32])->Vec<f32>{
+ let mut y=vec![0.0f32;WIDE];
+ for h in 0..STREAMS {
+    let start=h*H;
+    let mut sq=0.0f64;
+    for j in start..start+H {sq+=(x[j]*x[j]) as f64;}
+    let inv=1.0f32/((sq/H as f64) as f32+1e-6f32).sqrt();
+    for j in start..start+H {y[j]=(x[j]*inv)*g[j];}
+ }
+ y
+}
+fn mix(w:&mut Weights,base:&str,x:&[f32],head:bool)->io::Result<(Vec<f32>,Vec<f32>)>{
+ let g=w.vec(&format!("{}_norm.weight",base))?;
+ if x.len()!=WIDE || g.len()!=WIDE{return Err(bad("wrong hyperconnection width"));}
+ let norm=grouped(x,&g);
+ let key=if head {"down"}else{"down_inject"};
+ let mut z=w.mv(&format!("{}_{}.weight",base,key),&norm)?;
+ if z.len()!=(if head {256}else{260}){return Err(bad("wrong low rank width"));}
+ for t in &mut z {*t*=0.25;}
+ let inject=z[256..].to_vec();
+ for i in 0..256 {z[i]=silu_profile(z[i],w.exact_cpu);}
+ let gate=w.mv(&format!("{}_up.weight",base),&z[..256])?;
+ if gate.len()!=WIDE {return Err(bad("wrong stream gate width"));}
+ let mut cur=vec![0.0f32;H];
+ for i in 0..H {
+    let mut v=norm[i]*sigmoid_profile(gate[i],w.exact_cpu);
+    for h in 1..4 {let j=h*H+i;v+=norm[j]*sigmoid_profile(gate[j],w.exact_cpu);}
+    cur[i]=v*0.25;
+ }
+ finite(&cur)?;
+ Ok((cur,inject))
+}
+fn scatter(x:&mut [f32],y:&[f32],inj:&[f32],exact:bool)->io::Result<()>{
+ if x.len()!=WIDE || y.len()!=H || inj.len()!=4{return Err(bad("wrong scatter dimensions"));}
+ for h in 0..4 {
+    let gain=2.0*sigmoid_profile(inj[h],exact);
+    for j in 0..H {x[h*H+j]+=y[j]*gain;}
+ }
+ finite(x)
+}
+
+struct Context {
+ delta:Vec<delta::State>, attn:Vec<attn::State>, ple:ple::State, pos:usize
+}
+fn trace(x:&[f32],stage:&str,il:usize,dir:&str,pos:usize)->io::Result<()>{
+ finite(x)?;
+ let mut ss=0.0f64;
+ let mut hash=0xcbf29ce484222325u64;
+ for &v in x {
+    ss+=(v as f64)*(v as f64);
+    hash=(hash^(v.to_bits() as u64)).wrapping_mul(1099511628211);
+ }
+ println!("trace {} {} {} {} {:016x} rms={:.8}",pos,il,stage,x.len(),hash,(ss/x.len() as f64).sqrt());
+ if dir!="-" {
+    let mut f=File::create(format!("{}/{}_{}_{}.f32",dir,pos,il,stage))?;
+    let mut b=Vec::with_capacity(4*x.len());
+    for &v in x{b.extend_from_slice(&v.to_le_bytes());}
+    f.write_all(&b)?;
+ }
+ Ok(())
+}
+impl Context {
+ fn new()->Context{
+    let mut d=Vec::new();let mut a=Vec::new();
+    for _ in 0..DEPTH {d.push(delta::new());a.push(attn::new());}
+    Context{delta:d,attn:a,ple:ple::new(),pos:0}
+ }
+ fn step(&mut self,w:&mut Weights,token:usize,want_logits:bool,dir:&str)->io::Result<usize>{
+    let pos=self.pos;
+    if pos>=attn::MAX_TOKENS || token>=VOCAB{return Err(bad("out of supported range"));}
+    let now=Instant::now();
+    let before=w.bytes;
+    println!("input {} {}",pos,token);
+    let emb=w.row("token_embd.weight",token)?;
+    trace(&emb,"embedding",0,dir,pos)?;
+    let mut x=Vec::with_capacity(WIDE);
+    for _ in 0..4{x.extend_from_slice(&emb);}
+    for il in 0..DEPTH {
+        if il==1 {
+            ple::step(w,il,token,&mut x,&mut self.ple)?;
+            trace(&x,"ple",il,dir,pos)?;
+        }
+        let (a,i)=mix(w,&name(il,"hc_attn"),&x,false)?;
+        if il==0 || dir!="-" {trace(&a,"attn_in",il,dir,pos)?;}
+        let y=if il%4==3 {attn::step(w,il,&a,&mut self.attn[il])?}
+              else {delta::step(w,il,&a,&mut self.delta[il])?};
+        scatter(&mut x,&y,&i,w.exact_cpu)?;
+        if il==0 || dir!="-" {trace(&x,"post_attn",il,dir,pos)?;}
+        let (f,j)=mix(w,&name(il,"hc_ffn"),&x,false)?;
+        let z=ffn::step(w,il,&f)?;
+        scatter(&mut x,&z,&j,w.exact_cpu)?;
+        trace(&x,"layer",il,dir,pos)?;
+        if il%4==3 {println!("progress {} {} {} {}",pos,il,now.elapsed().as_millis(),w.bytes-before);}
+    }
+    self.pos+=1;
+    if !want_logits {return Ok(VOCAB);}
+    let (a,_)=mix(w,"output_hc",&x,true)?;
+    trace(&a,"head",DEPTH,dir,pos)?;
+    let logits=w.mv("output.weight",&a)?;
+    if logits.len()!=VOCAB{return Err(invalid());}
+    trace(&logits,"logits",DEPTH,dir,pos)?;
+    let mut ids=[VOCAB;5];
+    for idx in 0..VOCAB {
+        let mut at=0;
+        while at<5 && ids[at]!=VOCAB && logits[ids[at]]>=logits[idx]{at+=1;}
+        if at<5{
+            let mut j=4;
+            while j>at{ids[j]=ids[j-1];j-=1;}
+            ids[at]=idx;
+        }
+    }
+    for j in 0..5 {println!("rank {} {} {} {:.8}",pos,j+1,ids[j],logits[ids[j]]);}
+    println!("next {} {} elapsed_ms={} packed_bytes={}",pos,ids[0],now.elapsed().as_millis(),w.bytes-before);
+    Ok(ids[0])
+ }
+}
+fn main()->io::Result<()>{
+ let args:Vec<String>=std::env::args().collect();
+ if args.len()<6{return Err(bad("usage: forward SHARD1 SHARD2 DUMP_DIR_OR_- STEPS ID [ID ...]"));}
+ let steps=args[4].parse::<usize>().map_err(|_|invalid())?;
+ let mut ids=Vec::new();
+ for s in &args[5..]{
+    let token=s.parse::<usize>().map_err(|_|invalid())?;
+    if token>=VOCAB{return Err(bad("invalid input token"));}
+    ids.push(token);
+ }
+ if steps==0 || steps>attn::MAX_TOKENS || ids.len()+steps-1>attn::MAX_TOKENS {
+    return Err(bad("text window exceeds short-context QSA limit or invalid steps"));
+ }
+ let start=Instant::now();
+ let t=std::env::var("Q4_THREADS").unwrap_or_else(|_|String::from("1"));
+ let nt=t.parse::<usize>().map_err(|_|invalid())?;
+ if nt==0 || nt>8 {return Err(bad("worker count must be 1 to 8"));}
+ let fused=std::env::var("Q4_SCALAR").is_err();
+ let profile=std::env::var("Q4_ARITHMETIC_PROFILE").unwrap_or_else(|_|String::from("ggml-cpu-59b7165-avx2-fma-portable-math"));
+ let (activation_quantized,exact_cpu)=parse_arithmetic_profile(&profile)?;
+ println!("engine.arithmetic_profile {}",profile);
+ write_arithmetic_profile(&args[3],&profile)?;
+ let mut w=Weights::open(&args[1],&args[2],nt,fused,activation_quantized,exact_cpu)?;
+ println!("workers {} fused_k {}",nt,fused);
+ println!("index {} tensors {} ms",w.idx.len(),start.elapsed().as_millis());
+ let mut ctx=Context::new();
+ let mut next=0;
+ for i in 0..ids.len(){
+    next=ctx.step(&mut w,ids[i],i+1==ids.len(),&args[3])?;
+ }
+ let pre=start.elapsed().as_micros();
+ let clock=Instant::now();
+ let mut count=1;
+ while count<steps && next!=248046 {
+    next=ctx.step(&mut w,next,true,&args[3])?;
+    count+=1;
+ }
+ println!("done prompt={} first_us={} decode_steps={} decode_us={} packed_bytes={}",ids.len(),pre,count-1,clock.elapsed().as_micros(),w.bytes);
+ Ok(())
+}
