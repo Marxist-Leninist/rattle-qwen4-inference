@@ -1,0 +1,5 @@
+shard=0 tensors=911 index_bytes=11006560 file_bytes=9752076384
+shard=1 tensors=1 index_bytes=192 file_bytes=11520258240
+PASS split shards=2 tensors=912 architecture=qwen4exp
+real-directory-sha256=535a8fe0f7c4826f410366d8d8654f6a24535c59c0b16aba4f72d22968803dab
+Verified actual tensor directories with original offsets and lengths; payload was not verified.

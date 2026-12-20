@@ -1,0 +1,11 @@
+PASS complete in-order shards
+PASS reversed order
+PASS missing shard
+PASS same file duplicated
+PASS wrong logical count
+PASS wrong physical count
+PASS cross-shard repeated tensor
+PASS mismatched architecture
+PASS mismatched alignment
+PASS unknown quant format
+PASS short tensor payload

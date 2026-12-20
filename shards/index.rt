@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+use std::{fs::File,io::{self,Read,BufReader,Seek,SeekFrom}};
+
+const LIMIT:u64=256*1024*1024;
+fn bad(msg:&str)->io::Error{io::Error::other(String::from(msg))}
+fn invalid()->io::Error{bad("invalid or truncated GGUF")}
+struct Reader{file:BufReader<File>,pos:u64,len:u64}
+impl Reader{
+ fn read(&mut self,b:&mut[u8])->io::Result<()>{
+  let end=self.pos.checked_add(b.len() as u64).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  self.file.read_exact(b)?;self.pos=end;Ok(())
+ }
+ fn skip(&mut self,n:u64)->io::Result<()>{
+  let end=self.pos.checked_add(n).ok_or_else(invalid)?;
+  if end>self.len || end>LIMIT{return Err(invalid());}
+  if n<=128 { let mut temp=[0u8;128]; self.file.read_exact(&mut temp[..n as usize])?; } else { self.file.seek(SeekFrom::Start(end))?; }
+  self.pos=end;Ok(())
+ }
+ fn u32(&mut self)->io::Result<u32>{let mut b=[0u8;4];self.read(&mut b)?;Ok(u32::from_le_bytes(b))}
+ fn u64(&mut self)->io::Result<u64>{let mut b=[0u8;8];self.read(&mut b)?;Ok(u64::from_le_bytes(b))}
+ fn string(&mut self)->io::Result<String>{
+  let n=self.u64()?;
+  if n>1024*1024{return Err(bad("metadata string too large"));}
+  let mut b=vec![0u8;n as usize];self.read(&mut b)?;String::from_utf8(b).map_err(|_|invalid())
+ }
+ fn skipstring(&mut self)->io::Result<()>{let n=self.u64()?;self.skip(n)}
+ fn value(&mut self,t:u32)->io::Result<()>{
+  if t==8{return self.skipstring();}
+  if t==9{
+   let e=self.u32()?;let n=self.u64()?;
+   if n>16_000_000 || e==9{return Err(bad("unsupported GGUF array"));}
+   if e==8{for _ in 0..n{self.skipstring()?;}return Ok(());}
+   return self.skip(n.checked_mul(scalar_width(e)?).ok_or_else(invalid)?);
+  }
+  self.skip(scalar_width(t)?)
+ }
+}
+fn scalar_width(t:u32)->io::Result<u64>{match t{0|1|7=>Ok(1),2|3=>Ok(2),4|5|6=>Ok(4),10|11|12=>Ok(8),_=>Err(bad("unknown GGUF metadata type"))}}
+fn layout(t:u32)->Option<(u64,u64)>{
+ match t{
+ 0=>Some((1,4)),1=>Some((1,2)),2=>Some((32,18)),3=>Some((32,20)),
+ 6=>Some((32,22)),7=>Some((32,24)),8=>Some((32,34)),9=>Some((32,36)),
+ 10=>Some((256,84)),11=>Some((256,110)),12=>Some((256,144)),
+ 13=>Some((256,176)),14=>Some((256,210)),15=>Some((256,292)),
+ 16=>Some((256,66)),17=>Some((256,74)),18=>Some((256,98)),19=>Some((256,50)),
+ 20=>Some((32,18)),21=>Some((256,110)),22=>Some((256,82)),23=>Some((256,136)),
+ 24=>Some((1,1)),25=>Some((1,2)),26=>Some((1,4)),27|28=>Some((1,8)),
+ 29=>Some((256,56)),30=>Some((1,2)),
+ _=>None}
+}
+struct Tensor {name:String, axes:Vec<u64>,kind:u32,offset:u64,bytes:Option<u64>}
+struct Shard{version:u32,arch:String,align:u64,split_no:Option<u16>,split_count:Option<u16>,split_tensors:Option<u32>,start:u64,len:u64,tt:Vec<Tensor>}
+fn inspect(path:&str)->io::Result<Shard>{
+ let f=File::open(path)?;let len=f.metadata()?.len();
+ let mut r=Reader{file:BufReader::new(f),pos:0,len};
+ let mut magic=[0u8;4];r.read(&mut magic)?;if magic!=[71,71,85,70]{return Err(bad("not a little-endian GGUF"));}
+ let version=r.u32()?;if version!=3 && version!=2{return Err(bad("unsupported GGUF version or byte order"));}
+ let nt=r.u64()?;let nm=r.u64()?;
+ if nt>100_000 || nm>100_000{return Err(bad("GGUF index exceeds inspector limits"));}
+ let mut align=32u64;let mut arch=String::new();let mut split_no=None;let mut split_count=None;let mut split_tensors=None;
+ let mut metadata_keys=std::collections::BTreeSet::new();
+ for _ in 0..nm{
+  let k=r.string()?;let t=r.u32()?;
+  match k.as_str(){
+   "general.architecture" if t==8=>{arch=r.string()?;},
+   "general.alignment" if t==4=>{align=r.u32()? as u64;},
+   "split.no"|"split.count" if t==2=>{
+    let mut bytes=[0u8;2];r.read(&mut bytes)?;let v=u16::from_le_bytes(bytes);
+    if k=="split.no"{split_no=Some(v);}else{split_count=Some(v);}
+   },
+   "split.tensors.count" if t==5=>{split_tensors=Some(r.u32()?);},
+   "general.architecture"|"general.alignment"|"split.no"|"split.count"|"split.tensors.count"=>return Err(bad("unexpected type for required metadata")),
+   _=>{r.value(t)?;}
+  }
+  if !metadata_keys.insert(k){return Err(bad("duplicate metadata key"));}
+ }
+ if align==0 || align>1_048_576 || align&(align-1)!=0{return Err(bad("invalid GGUF alignment"));}
+ let mut tt=Vec::new();let mut names=std::collections::BTreeSet::new();
+ for _ in 0..nt{
+  let name=r.string()?;
+  if !names.insert(name.clone()){return Err(bad("duplicate tensor name"));}
+  let ndim=r.u32()?;if ndim==0 || ndim>4{return Err(bad("invalid tensor dimensions"));}
+  let mut axes=Vec::new();for _ in 0..ndim{let a=r.u64()?;if a==0{return Err(invalid());}axes.push(a);}
+  let kind=r.u32()?;let offset=r.u64()?;
+  if offset%align!=0{return Err(bad("unaligned tensor offset"));}
+  let bytes=match layout(kind){Some((block,bsize))=>{
+   if axes[0]%block!=0{return Err(bad("row width not a multiple of quant block size"));}
+   let mut acc=(axes[0]/block).checked_mul(bsize).ok_or_else(invalid)?;
+   for i in 1..axes.len(){acc=acc.checked_mul(axes[i]).ok_or_else(invalid)?;}
+   Some(acc)
+  },None=>None};
+  tt.push(Tensor{name,axes,kind,offset,bytes});
+ }
+ let start=r.pos.checked_add(align-1).ok_or_else(invalid)?/align*align;
+ if start>len{return Err(invalid());}
+ tt.sort_by_key(|v|v.offset);
+ for i in 0..tt.len(){
+  let v=&tt[i];let a=start.checked_add(v.offset).ok_or_else(invalid)?;
+  if a>=len{return Err(invalid());}
+  let end=match v.bytes{Some(b)=>a.checked_add(b).ok_or_else(invalid)?,None=>a};
+  if end>len{return Err(bad("tensor extends beyond file"));}
+  if i+1<tt.len(){let next=start.checked_add(tt[i+1].offset).ok_or_else(invalid)?;
+   if next<=a || next<end{return Err(bad("overlapping tensors"));}
+  }
+ }
+ Ok(Shard{version,arch,align,split_no,split_count,split_tensors,start,len,tt})
+}
+
+fn main()->io::Result<()>{
+ let a:Vec<String>=std::env::args().skip(1).collect();
+ if a.len()<2||a.len()>32{return Err(bad("provide every split shard in order"));}
+ let mut all=std::collections::BTreeSet::new();
+ let mut arch=String::new();let mut align=0u64;let mut total=None;
+ for i in 0..a.len(){
+  let shard=inspect(&a[i])?;
+  if shard.version!=3||shard.split_no!=Some(i as u16)||shard.split_count!=Some(a.len() as u16)||shard.split_tensors.is_none(){return Err(bad("mismatched split identity"));}
+  if i==0 {arch=shard.arch.clone();align=shard.align;total=shard.split_tensors;}
+  if arch.is_empty()||(!shard.arch.is_empty()&&shard.arch!=arch)||align!=shard.align||total!=shard.split_tensors{return Err(bad("mismatched split metadata"));}
+  for t in &shard.tt{
+   if t.bytes.is_none(){return Err(bad("unknown tensor layout in model shard"));}
+   if !all.insert(t.name.clone()){return Err(bad("duplicate tensor name across shards"));}
+  }
+  println!("shard={} tensors={} index_bytes={} file_bytes={}",i,shard.tt.len(),shard.start,shard.len);
+ }
+ if total!=Some(all.len() as u32){return Err(bad("declared tensor count does not match aggregate"));}
+ println!("PASS split shards={} tensors={} architecture={}",a.len(),all.len(),arch);
+ Ok(())
+}

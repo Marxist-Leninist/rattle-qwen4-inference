@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+use std::io::{self,Read};
+const MAX_TEXT:u64=16*1024*1024;
+const MAX_VECTOR:usize=262144;
+fn err(s:&str)->io::Error{io::Error::other(String::from(s))}
+struct Graph { dim:usize, heads:usize, kpool:usize, n_kv:usize, budget:usize,
+               weights:Vec<f32>, pool_rows:Vec<usize>, n_pool:usize, scale:f32 }
+impl Graph{
+ fn score(&self,q:&[f32],p:usize)->io::Result<f32>{
+  let start=p*self.dim;
+  let mut sum=0f32;
+  for h in 0..self.heads{
+   let mut dot=0f32;
+   for j in 0..self.dim{dot+=q[h*self.dim+j]*self.weights[start+j];}
+   if !dot.is_finite(){return Err(err("nonfinite head dot"));}
+   if dot>0.{sum+=dot*self.scale;}
+  }
+  if !sum.is_finite(){return Err(err("nonfinite pool score"));}
+  Ok(sum)
+ }
+ fn pick(&self,q:&[f32],valid:&[usize],tail:&[usize])->io::Result<(Vec<usize>,Vec<f32>)>{
+  let mut pool_scores=vec![f32::NEG_INFINITY;self.n_pool];
+  let take=(self.budget/self.kpool).min(self.n_pool);
+  let mut ranked:Vec<(f32,usize)>=Vec::new();
+  for p in 0..self.n_pool{
+   if valid[p]==1{
+    let score=self.score(q,p)?;
+    pool_scores[p]=score;
+    ranked.push((score,p));
+   }
+  }
+  ranked.sort_by(|a,b|b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+  // Reference top-k membership is unambiguous only away from cutoff ties.
+  // Negative-infinity pools remain excluded, even when fewer than take are visible.
+  if take>0 && take<ranked.len() && ranked[take-1].0==ranked[take].0{
+   return Err(err("top-k cutoff tie: need reference comparator or real trace"));
+  }
+  let mut keep=std::collections::BTreeSet::new();
+  for i in 0..ranked.len().min(take){
+   let p=ranked[i].1;
+   for j in 0..self.kpool{
+    let r=self.pool_rows[p*self.kpool+j];
+    if r==self.n_kv{return Err(err("visible pool cannot contain sentinel"));}
+    if !keep.insert(r){return Err(err("overlapping visible pools"));}
+   }
+  }
+  for &r in tail{
+   if r==self.n_kv{continue;}
+   if !keep.insert(r){return Err(err("overlapping live tail and selected pool"));}
+  }
+  Ok((keep.into_iter().collect(),pool_scores))
+ }
+}
+fn word<T:std::str::FromStr>(s:&mut std::str::SplitWhitespace<'_>)->io::Result<T>{
+ s.next().and_then(|x|x.parse::<T>().ok()).ok_or_else(||err("missing or invalid field"))
+}
+fn floats(s:&mut std::str::SplitWhitespace<'_>,n:usize)->io::Result<Vec<f32>>{
+ let mut a=Vec::with_capacity(n);
+ for _ in 0..n{let v:f32=word(s)?;if !v.is_finite(){return Err(err("nonfinite vector value"));}a.push(v);}
+ Ok(a)
+}
+fn ids(s:&mut std::str::SplitWhitespace<'_>,n:usize,max:usize)->io::Result<Vec<usize>>{
+ let mut a=Vec::with_capacity(n);
+ for _ in 0..n{let v:usize=word(s)?;if v>max{return Err(err("index out of range"));}a.push(v);}
+ Ok(a)
+}
+fn within(a:usize,b:usize)->bool{a.checked_mul(b).is_some_and(|v|v<=MAX_VECTOR)}
+fn main()->io::Result<()>{
+ let mut buf=String::new();io::stdin().take(MAX_TEXT+1).read_to_string(&mut buf)?;
+ if buf.len() as u64>MAX_TEXT{return Err(err("fixture input too large"));}
+ let mut s=buf.split_whitespace();
+ let dim:usize=word(&mut s)?;let heads=word(&mut s)?;let kpool=word(&mut s)?;let n_kv=word(&mut s)?;
+ let budget=word(&mut s)?;let n_pool=word(&mut s)?;let n_query:usize=word(&mut s)?;let n_tail:usize=word(&mut s)?;
+ if dim==0 || heads==0 || kpool==0 || n_kv==0 || n_pool==0 || n_kv>2147483647
+      || !within(dim,heads) || !within(n_pool,dim) || !within(n_pool,kpool) || n_tail>MAX_VECTOR || n_query>4096{
+  return Err(err("invalid or excessive QSA layout"));
+ }
+ let weights=floats(&mut s,dim*n_pool)?;
+ let pool_rows=ids(&mut s,kpool*n_pool,n_kv)?;
+ let g=Graph{dim,heads,kpool,n_kv,budget,weights,pool_rows,n_pool,scale:1./(dim as f32).sqrt()};
+ for _ in 0..n_query{
+  let q=floats(&mut s,dim*heads)?;let valid=ids(&mut s,n_pool,1)?;let tail=ids(&mut s,n_tail,n_kv)?;
+  let (keep,scores)=g.pick(&q,&valid,&tail)?;
+  print!("scores");for x in scores{print!(" {:08x}",x.to_bits());}println!();
+  print!("rows");for x in keep{print!(" {}",x);}println!();
+ }
+ if s.next().is_some(){return Err(err("unexpected extra field"));}
+ Ok(())
+}
