@@ -7,3 +7,5 @@ The Linux CPU forward pass now covers all 40 main layers for the target 1-bit Qw
 Native Windows file mapping and one real quantized row are verified; end-to-end Windows generation, a live chat GUI, and full-model GPU inference are still in progress.
 
 [Original component preview](docs/initial-research-preview.md). Code only; no checkpoint weights or raw captures.
+
+[Live-only Linux console](engine/console/README.md): connect a local Rattle engine and the real GGUF shards. No replay and no public hosted model endpoint.

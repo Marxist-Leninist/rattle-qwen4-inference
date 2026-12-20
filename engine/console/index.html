@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Qwen4 Rattle Console</title>
+<style>
+:root{color-scheme:dark;--page:#151119;--panel:#211a2a;--header:#251d30;--edge:#3d3149;--rule:#594963;--text:#f7f1fa;--hint:#cbbbd4;--accent:#cfabfb;--ink:#241632;--chip:#2a2334;font:16px/1.5 ui-sans-serif,system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;color:var(--text);background:var(--page)}button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.58}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+header{border-bottom:1px solid var(--rule);background:var(--header);padding:1rem clamp(1rem,4vw,3.5rem);display:flex;align-items:center;justify-content:space-between;gap:1.25rem;flex-wrap:wrap}h1,h2,h3,p{margin:0}h1{font-size:clamp(1.45rem,4vw,2.6rem);letter-spacing:-.04em;line-height:1.2}h2{font-size:clamp(1.45rem,3vw,2rem);line-height:1.2}h3{font-size:1.1rem}.secondary{font-size:.9rem;color:var(--hint)}
+button,input,select{border:1px solid #897695;border-radius:.55rem;background:transparent;color:var(--text);padding:.47rem .7rem}option{background:var(--panel)}.primary{color:var(--ink);background:var(--accent);border-color:var(--accent);font-weight:750;min-width:10rem}
+main{max-width:1260px;margin:0 auto;padding:clamp(.75rem,2vw,1.6rem);display:grid;grid-template-columns:minmax(0,1.85fr) minmax(300px,1fr);gap:1rem}
+.panel{background:var(--panel);border:1px solid var(--edge);border-radius:.85rem;padding:clamp(.95rem,2vw,1.6rem);min-width:0}
+.intro{padding-bottom:1rem;border-bottom:1px solid var(--rule)}.intro p,.meta{color:var(--hint)}.intro p{margin-top:.3rem}
+.job{margin:1.25rem 0;display:grid;gap:.9rem}.inputs{display:flex;gap:.7rem;flex-wrap:wrap;align-items:end}.inputs label{display:grid;gap:.3rem}.prompt-label{flex:1;min-width:12rem}.inputs input{width:100%;font-family:ui-monospace,monospace}
+.actions{display:flex;gap:.55rem;flex-wrap:wrap}
+.output{border-top:1px solid var(--rule);padding-top:1rem;min-height:9.5rem}.chips{display:flex;flex-wrap:wrap;gap:.45rem;margin:.55rem 0}.chip{border:1px solid #a28bb0;background:var(--chip);border-radius:.42rem;padding:.17rem .65rem;font:bold 1.15rem/1.5 ui-monospace,monospace;min-width:2.3rem;text-align:center}
+#status{min-height:1.5em;color:var(--hint);margin:.45rem 0}.metric{margin:.9rem 0;padding:1rem;border:1px solid var(--accent);border-radius:.75rem}
+.metric strong{display:block;color:var(--accent);line-height:1.2;font-size:1.5rem}.metric p{margin-top:.3rem}
+.aside-section{border-top:1px solid var(--rule);padding-top:1rem;margin-top:1rem}.aside-section p{margin-top:.25rem}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.3rem .85rem;margin:.75rem 0}dt{color:var(--hint)}dd{margin:0}
+details{margin-top:1rem;font-size:.9rem}summary{cursor:pointer;color:var(--accent)}code{font-family:ui-monospace,monospace;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--chip);border:1px solid var(--edge);border-radius:.4rem;padding:.65rem}[hidden]{display:none!important}
+@media(max-width:790px){main{grid-template-columns:1fr}header{gap:.7rem}}
+</style></head>
+<body>
+<header><h1>Qwen4 Rattle Console</h1><span class="secondary">Local native Linux inference</span></header>
+<main>
+<section class="panel" aria-labelledby="run-heading">
+<div class="intro"><h2 id="run-heading">Generate tokens</h2><p>Run the native Rattle forward executable with your local GGUF shards.</p></div>
+<div class="job">
+<div class="inputs">
+<label class="prompt-label" for="prompt">Input token IDs<input id="prompt" value="17 10 17 28" maxlength="160" autocomplete="off" spellcheck="false"></label>
+<label for="limit">Output limit<select id="limit"><option>1</option><option>2</option><option>3</option><option selected>4</option></select></label>
+</div><p class="meta">One to eight space-separated IDs. This is a low-level model console, not a text chat or tokenizer.</p>
+<div class="actions"><button id="run" class="primary" type="button" disabled>Run live engine</button><button id="stop" type="button" disabled>Stop</button><button id="reconnect" type="button">Check connection</button></div>
+</div>
+<div class="output"><h3>Live output token IDs</h3><div id="tokens" class="chips" aria-live="polite"></div><p id="status" role="status">No live run yet.</p></div>
+<details id="setup" open><summary>Start the local bridge</summary><p>Run this on Linux with your actual compiled Rattle executable and both GGUF shards. Open the localhost URL printed by the command; opening this HTML file alone cannot generate tokens.</p><pre>python3 bridge.py --engine ./forward --shard1 shard1.gguf --shard2 shard2.gguf</pre></details>
+</section>
+<aside class="panel" aria-labelledby="backend-heading">
+<h2 id="backend-heading">Engine connection</h2>
+<div class="metric"><strong id="state">Disconnected</strong><p id="detail">Only an explicitly started loopback bridge can provide live output.</p></div>
+<h3>Target model</h3><p>Qwen4-35B-A3B · UD-IQ1_S</p><p class="meta">The bridge checks GGUF headers, not full shard hashes.</p>
+<div class="aside-section"><h3>This run</h3><dl><dt>Live tokens</dt><dd id="count">0</dd><dt>First token</dt><dd id="first">—</dd><dt>Elapsed</dt><dd id="elapsed">—</dd></dl><p class="meta">Times include the local bridge and browser, not a GPU benchmark.</p></div>
+<div class="aside-section"><h3>Scope</h3><p class="meta">Linux only. Windows forward execution is unverified. Token IDs are not decoded text.</p></div>
+</aside>
+</main>
+<script>
+'use strict';
+const id=name=>document.getElementById(name);
+const loopback=location.protocol==='http:'&&location.hostname==='127.0.0.1';
+let connection=false, live=null, revision=0;
+const text=(name,value)=>{id(name).textContent=String(value);};
+const controls=()=>{id('run').disabled=!connection||live!==null;id('stop').disabled=live===null;id('reconnect').disabled=live!==null;};
+const setState=(state,detail)=>{text('state',state);text('detail',detail);};
+const sec=t=>(Math.max(0,t)/1000).toFixed(2)+' s';
+async function connect(){
+  if(live)return;
+  connection=false;controls();id('setup').open=true;
+  if(!loopback){setState('Disconnected','Open the URL printed by the Linux loopback bridge.');return;}
+  const thisCheck=++revision;
+  try{
+    const r=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(1800)});
+    if(!r.ok)throw Error('status');
+    const data=await r.json();if(thisCheck!==revision)return;
+    if(data.ready!==true)throw Error('status');
+    connection=true;id('setup').open=false;
+    setState('Bridge connected',data.binary_matches_verified?'Engine binary matches the verified Linux diagnostic build. Shard content is not independently verified here.':'A local executable is configured. Its binary is not the previously verified Linux build.');
+  }catch(_){if(thisCheck===revision)setState('Disconnected','No ready Linux bridge at this loopback address.');}
+  finally{controls();}
+}
+function appendToken(n){
+  const c=document.createElement('code');c.className='chip';c.textContent=String(n);id('tokens').append(c);
+}
+function stop(){
+  if(!live)return;
+  revision++;live.abort();live=null;controls();
+  text('status','Run cancelled. Any displayed tokens came from the interrupted native run.');
+}
+async function run(){
+  if(!connection||live)return;
+  const input=id('prompt').value.trim(), limit=Number(id('limit').value);
+  if(!/^\d+(?:\s+\d+){0,7}$/.test(input)){text('status','Enter one to eight space-separated token IDs.');return;}
+  const tokens=input.split(/\s+/).map(Number);
+  if(tokens.some(t=>!Number.isSafeInteger(t)||t<0||t>=248320)||!Number.isInteger(limit)||limit<1||limit>4){
+    text('status','Check the token IDs and output limit.');return;
+  }
+  const stamp=++revision;live=new AbortController();controls();id('tokens').replaceChildren();text('count',0);text('first','—');text('elapsed','—');
+  text('status','Starting native inference. Loading and prefill may take a while.');
+  const started=performance.now();let n=0, complete=false;
+  try{
+    const r=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tokens,limit}),cache:'no-store',signal:live.signal});
+    if(r.status===409)throw Error('The local bridge is already running another request.');
+    if(!r.ok||!r.body)throw Error('The live engine did not accept the request.');
+    const reader=r.body.getReader(), decoder=new TextDecoder();let pending='';
+    while(!complete){
+      const part=await reader.read();
+      if(stamp!==revision)return;
+      if(part.done)break;
+      pending+=decoder.decode(part.value,{stream:true});
+      for(let end;(end=pending.indexOf('\n'))>=0;){
+        const data=JSON.parse(pending.slice(0,end));pending=pending.slice(end+1);
+        text('elapsed',sec(performance.now()-started));
+        if(data.type==='token'){
+          if(n>=limit||data.position!==tokens.length-1+n||!Number.isInteger(data.token)||data.token<0||data.token>=248320)
+            throw Error('The native backend returned an invalid token sequence.');
+          if(!n)text('first',sec(performance.now()-started));
+          appendToken(data.token);n++;text('count',n);
+          text('status',n+' live '+(n===1?'token':'tokens')+' received from the native engine.');
+        }else if(data.type==='error'){
+          throw Error(data.reason==='time_limit'?'The native run hit its local time limit.':'The native run did not complete.');
+        }else if(data.type==='done'){
+          if(n!==limit)throw Error('The engine returned fewer tokens than requested.');
+          complete=true;
+        }else if(data.type==='waiting'&&!n)text('status','Still waiting for the first native token…');
+      }
+      if(pending.length>16384)throw Error('The local stream exceeded its framing limit.');
+    }
+    if(!complete)throw Error('The live connection ended early.');
+    text('status','Completed: '+n+' live '+(n===1?'token':'tokens')+'.');
+  }catch(e){
+    if(stamp===revision){live.abort();text('status',(e.message||'Inference failed.')+(n?' Displayed tokens are partial.':''));}
+  }finally{if(stamp===revision){live=null;controls();}}
+}
+id('run').onclick=run;id('stop').onclick=stop;id('reconnect').onclick=connect;
+addEventListener('keydown', e=>{if(e.key==='Escape')stop();});
+connect();
+</script>
+</body></html>
